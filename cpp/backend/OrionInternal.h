@@ -661,6 +661,14 @@ struct CameraUBO {
     // GLSL 侧 vec4 windParams（camera_ubo.glsl）；helper 在 wind_common.glsl。
     // 宿主：Settings.cpp g_windAngle/g_windStrength/g_windGust → populateWindParams。
     float windParams[4];
+
+    // ── 2026-12-01 全物理 Hillaire 2020 大气系统运行时参数块 ──
+    //   atmoParams0: x=rayleighScale, y=mieDensityScale, z=mieAnisotropy, w=ozoneScale
+    //   atmoParams1: x=multiScatterScale, y=aerialPerspectiveScale, z=nightAirglowScale, w=sunIrradianceTOA(5.04)
+    //   atmoParams2: x=mieAbsorptionRatio(0.111111), y=groundAlbedo(0.10), z=moonIrradianceTOA(0.12), w=validFlag(1.0)
+    float atmoParams0[4];
+    float atmoParams1[4];
+    float atmoParams2[4];
 };
 static_assert(offsetof(CameraUBO, cloudParams) == 448,
     "cloudParams must stay at offset 448: shaders place it right after weatherParams");
@@ -867,14 +875,20 @@ static_assert(offsetof(CameraUBO, windParams) == 3168,
     "windParams must start at 3168, immediately after matReuseAb: "
     "2026-11-21 the unified wind field (angle/strength/gust/valid) is appended "
     "at the tail; wind_common.glsl consumers read it via camera_ubo.glsl");
+static_assert(offsetof(CameraUBO, atmoParams0) == 3184,
+    "atmoParams0 must start at 3184, immediately after windParams");
+static_assert(offsetof(CameraUBO, atmoParams1) == 3200,
+    "atmoParams1 must start at 3200, immediately after atmoParams0");
+static_assert(offsetof(CameraUBO, atmoParams2) == 3216,
+    "atmoParams2 must start at 3216, immediately after atmoParams1");
 static_assert(offsetof(CameraUBO, moonParams) == 3104,
     "moonParams must start at 3104, immediately after perfBandParams: "
     "2026-11-16 the two moonlight knobs (lane x = new-moon light floor, "
     "lane y = daylight moon dim, lane z = validity flag) are appended at the "
     "tail; rt_test.rgen and rt_test.rmiss read them via camera_ubo.glsl");
-static_assert(sizeof(CameraUBO) == 3184,
+static_assert(sizeof(CameraUBO) == 3232,
     "CameraUBO size must match the std140 size of the shaders' CameraProperties "
-    "block (3168 -> 3184 when 2026-11-21 windParams was appended at the tail; "
+    "block (3184 -> 3232 when 2026-12-01 atmoParams0/1/2 were appended at the tail; "
     "3152 -> 3168 when 2026-11-17 matReuseAb was appended at the tail; "
     "3136 -> 3152 when 2026-11-16 visQueryAb was appended at the tail; "
     "3120 -> 3136 when 2026-11-16 fogMoodParams was appended at the tail; "
@@ -1100,6 +1114,12 @@ struct RTSectionAS
     bool compactCapable = false;
     bool blasCompacted = false;
 
+    uint32_t activeTriangleCount = 0;
+    uint32_t capacityTriangleCount = 0;
+    uint32_t refitGeneration = 0;
+    bool preferFastBuild = false;
+    bool pendingInPlaceRebuild = false;
+
     uint32_t vertexAddressSlot = 0;
     bool hasVertexAddressSlot = false;
 
@@ -1117,7 +1137,54 @@ struct RTSectionAS
     VkMicromapEXT opacityMicromap = VK_NULL_HANDLE;
     VkMicromapUsageEXT ommUsage{};
     bool hasOpacityMicromap = false;
+
+    static constexpr uint32_t DYNAMIC_BLAS_RING_SLOTS_CONST = 3u;
+    bool hasDynamicRing = false;
+    uint32_t activeDynamicSlot = 0u;
+    uint32_t refitSrcDynamicSlot = 0u;
+    struct DynamicBlasRingSlot
+    {
+        VkBuffer vertexBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory vertexMemory = VK_NULL_HANDLE;
+        void* vertexMapped = nullptr;
+        bool ownsVertexMemory = false;
+        VkDeviceAddress vertexAddress = 0;
+
+        VkBuffer blasBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory blasMemory = VK_NULL_HANDLE;
+        VkAccelerationStructureKHR blas = VK_NULL_HANDLE;
+        VkDeviceAddress blasAddress = 0;
+
+        uint32_t sectionMemorySlab = 0;
+        uint32_t sectionMemoryChunk = 0;
+        VkDeviceSize sectionMemoryChunkBytes = 0;
+        bool hasSectionMemoryChunk = false;
+
+        uint32_t vertexAddressSlot = 0;
+        bool hasVertexAddressSlot = false;
+
+        uint32_t lastActiveTriangleCount = 0;
+        bool everBuilt = false;
+    };
+    DynamicBlasRingSlot dynamicRing[3]{};
 };
+inline constexpr uint32_t DYNAMIC_BLAS_RING_SLOTS = 3u;
+inline void syncSectionActiveDynamicSlot(RTSectionAS& section)
+{
+    if(!section.hasDynamicRing)
+    {
+        return;
+    }
+    const RTSectionAS::DynamicBlasRingSlot& slot =
+        section.dynamicRing[section.activeDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
+    section.vertexBuffer = slot.vertexBuffer;
+    section.vertexAddress = slot.vertexAddress;
+    section.blasBuffer = slot.blasBuffer;
+    section.blas = slot.blas;
+    section.blasAddress = slot.blasAddress;
+    section.vertexAddressSlot = slot.vertexAddressSlot;
+    section.hasVertexAddressSlot = slot.hasVertexAddressSlot;
+}
 struct OmmCutoutInput
 {
     std::vector<uint8_t> data;
@@ -1217,6 +1284,7 @@ struct RtxSectionBuildBufferSlot
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize bytes = 0u;
+    void* mapped = nullptr;
     bool inFlight = false;
 };
 
@@ -1289,7 +1357,7 @@ inline constexpr float AE_DEFAULT_CLOUD_WEIGHT = 1.0f;
 inline constexpr float AE_DEFAULT_TRANSITION_EV = 2.0f;
 // 反投影深度 <= 该值视为"没有几何命中"（reversed-Z）。
 inline constexpr float AE_SKY_DEPTH_EPS = 1.0e-6f;
-// 2026-11-23 起**退役**：rr_hdr_encode.comp 改为读 PostPush.exposureStrength
+// 2026-11-23 起**退役**：HDR 与 SDR 共用显示变换，曝光来自 AeState.exposureEV
 // （即 UI 的"自动曝光强度"，默认 0.6，与旧值逐位相同），HDR 与 SDR 同口径；
 // 云合成（Clouds.cpp）也改用 g_postExposureStrength，不再按 HDR 分支取常量。
 // 保留此常量仅供 A/B 与文档追溯，不要再作为运行期口径引用。
@@ -1404,14 +1472,10 @@ struct CloudCompositePush
 {
     float splitDistance;
     float mode;
-    // 2026-11-15：云 shoulder 白点 = exp2(-currentEV * exposureStrength) *
-    // whiteScale。exposureStrength 必须与下游曝光一致：
-    //   SDR → g_postExposureStrength（rr_sdr_post.comp 的 postPush.exposureStrength）
-    //   HDR → 0.6（rr_hdr_encode.comp 的 AE_EXPOSURE_STRENGTH 常量）
-    // 两者任何一个改了口径，这里都要跟着改，否则云的亮度会与画面曝光脱节。
+    // 云 shoulder 白点 = exp2(-exposureEV) * whiteScale，exposureEV 是 AE 实际施加的 EV
+    // （rr_ae_adapt.comp 写入 AeState），与 rr_display_post.comp 的曝光同口径。
     // 必须与 volumetric_cloud_composite.comp 的 CloudCompositePush 逐字节一致。
     float whiteScale;
-    float exposureStrength;
 };
 typedef sl::Result (*PFN_slInit)(const sl::Preferences&,uint64_t);
 typedef sl::Result (*PFN_slGetFeatureFunction)(
@@ -1650,23 +1714,48 @@ struct PbrSpriteRect
     uint32_t h = 0u;
 };
 
-// 32 × 4 字节 = 128：与着色器 PostPush 逐字对应。
-// 2026-10-23 追加 3 个色彩增益（lane 5..7）；
-// 2026-10-26 追加「色彩分级」24 lane（lane 8..31）—— 128 字节正好是 Vulkan 对
-// push constant 的**保底上限**（maxPushConstantsSize >= 128），所以到此为止，
-// 再加参数必须换 UBO，不要再往这里塞。
-struct PostProcessingPush
+// ============================================================================
+// 2026-11-29 显示后处理重写：PostDisplayUbo（post 描述符集 binding 5，std140）
+// + PostDisplayPush（push constant 16 B）。
+//
+// 旧的 128 B PostProcessingPush + 64 B 色彩管理 UBO 两套参数通道合并为一个按
+// **阶段分组**的 UBO；push 只放每帧可能切换的开关（曲线档 / 输出编码 / 锐度）。
+// 与 post_display_common.glsl 的 PostDisplayBlock / DisplayPush 逐字节对应。
+//
+//   曝光 EV 不在这里：它在 AeState SSBO（exposureEV = AE 实际施加的 EV）。
+// ============================================================================
+struct PostDisplayPush
 {
-    int32_t tonemapMode;
-    float exposureStrength;
-    float contrast;
-    float saturation;
-    float gamma;
+    int32_t tonemapMode;     // 0 Uchimura / 1 AgX / 2 Khronos / 3 ACES / 4 U2 / 5 Reinhard / 6 ACES2
+    int32_t outputEncoding;  // 0 = gamma（SDR）  1 = PQ Rec.2020（HDR10）
+    float sharpness;         // RCAS 强度，0 = 关
+    int32_t flags;           // bit0 预留
+};
+static_assert(sizeof(PostDisplayPush) == 16u,
+    "PostDisplayPush must match the GLSL DisplayPush layout (16 bytes)");
+
+struct PostDisplayUbo
+{
+    // 1. 曝光前：手动 EV 与创作增益
+    float manualEV;
     float gainR;
     float gainG;
     float gainB;
-
-    float manualEV;
+    // 2. 白平衡（Bradford CAT；6500 K / tint 0 时严格单位阵）
+    float wbColumn0[4];
+    float wbColumn1[4];
+    float wbColumn2[4];
+    // 3. 色调映射后的快速调整
+    float contrast;         // 显示域绕 0.45 的 S 曲线
+    float saturation;
+    float displayGamma;     // 分级空间 / SDR 输出编码的 gamma（HDR 下只是分级空间）
+    float contrastCurve;    // formerly unused: 0 legacy affine, 1 endpoint-preserving S
+    // 4. 输出
+    float hdrReferenceWhiteNits;
+    float hdrPeakNits;
+    float gamutCompress;
+    float ditherScale;
+    // 5. 精细分级（ColorGradeSettings，作用在分级空间）
     float blackPoint;
     float whitePoint;
     float gradeContrast;
@@ -1674,12 +1763,15 @@ struct PostProcessingPush
     float liftR;
     float liftG;
     float liftB;
+    float reserved1;
     float gradeGammaR;
     float gradeGammaG;
     float gradeGammaB;
+    float reserved2;
     float gradeGainR;
     float gradeGainG;
     float gradeGainB;
+    float reserved3;
     float shadowHue;
     float shadowStrength;
     float highlightHue;
@@ -1690,9 +1782,29 @@ struct PostProcessingPush
     float vignetteRadius;
     float hueRotate;
     float tintGreen;
+    float reserved4;
+    float reserved5;
 };
-static_assert(sizeof(PostProcessingPush) == 128u,
-    "PostProcessingPush must match the GLSL PostPush layout (32 lanes)");
+static_assert(sizeof(PostDisplayUbo) == 208u,
+    "PostDisplayUbo must match the GLSL PostDisplayBlock layout (13 x vec4)");
+
+// 每帧从 atomics 组装 PostDisplayUbo（PostFx.cpp）。返回 nullptr 表示 UBO 尚未创建。
+PostDisplayUbo* acquirePostDisplayUboForWrite();
+// 把 atomics 快照成 PostDisplayUbo（供日志 / 调试读取）。
+PostDisplayUbo snapshotPostDisplayUbo();
+
+// Session-only color diagnostics: 0 off, 1 original settings, 2 neutral bypass.
+// Never overwrite persisted settings or RT/material/sky parameters.
+extern std::atomic<int> g_colorDiagnosticMode;
+extern std::atomic<int> g_atlasColorVkFormat;
+bool colorNeutralDiagnosticActive();
+bool beginColorDiagnosticCapture(VkCommandBuffer cmd, const PostDisplayUbo& post, bool hdr);
+void endColorDiagnosticCapture(VkCommandBuffer cmd);
+void destroyColorDiagnosticResources();
+
+// Planckian 轨迹 + Bradford CAT：把"色温 T / 色调 tint 下的场景白"适配到 6500 K 参考白。
+// colMajor 输出 9 个 float（GLSL mat3 的列主序）。
+void computeWhiteBalanceMatrix(float kelvin, float tint, float* colMajor9);
 
 // VK_EXT_opacity_micromap requires a Synchronization2 dependency between the
 // micromap build write and the AS build read.  These private ABI mirrors keep
@@ -1883,6 +1995,65 @@ inline constexpr uint32_t SBT_RECORD_ALPHA  = 2u;
 inline constexpr uint32_t SBT_RECORD_WATER  = 3u;
 inline constexpr uint32_t SBT_RECORD_ENTITY = 4u;
 inline constexpr uint32_t SBT_HIT_RECORD_COUNT = 5u;
+
+inline bool isDynamicBlasClass(uint64_t classKey)
+{
+    const uint64_t c = classKey & ~SPATIAL_SECTION_KEY_MASK;
+    return c == SECTION_AS_CLASS_ENTITY ||
+           c == SECTION_AS_CLASS_LOCAL_PLAYER ||
+           c == SECTION_AS_CLASS_PARTICLE ||
+           c == SECTION_AS_CLASS_HAND;
+}
+
+inline bool isDynamicSpatialKey(uint64_t spatialKey)
+{
+    const uint64_t s = spatialKey & SPATIAL_SECTION_KEY_MASK;
+    return s <= ENTITY_RT_SPATIAL_KEY &&
+           s >= ENTITY_RT_SPATIAL_KEY - static_cast<uint64_t>(ENTITY_RT_LAYER_MAX_BUCKETS - 1u);
+}
+
+inline uint32_t nextDynamicTriangleBucket(uint32_t activeTris)
+{
+    if(activeTris == 0u)
+    {
+        return 0u;
+    }
+    if(activeTris <= 64u)
+    {
+        return 64u;
+    }
+    uint32_t p = 64u;
+    while(p < activeTris && p < (1u << 30u))
+    {
+        p <<= 1u;
+    }
+    const uint32_t mid = (p * 3u) / 4u;
+    return (activeTris <= mid) ? mid : p;
+}
+
+inline uint32_t nextDynamicTriangleBucketForClass(uint64_t classKey, uint32_t activeTris)
+{
+    if(activeTris == 0u)
+    {
+        return 0u;
+    }
+    const uint64_t c = classKey & ~SPATIAL_SECTION_KEY_MASK;
+    uint32_t minFloor = 64u;
+    if(c == SECTION_AS_CLASS_PARTICLE)
+    {
+        minFloor = 512u;
+    }
+    else if(c == SECTION_AS_CLASS_ENTITY)
+    {
+        minFloor = 512u;
+    }
+    else if(c == SECTION_AS_CLASS_HAND || c == SECTION_AS_CLASS_LOCAL_PLAYER)
+    {
+        minFloor = 128u;
+    }
+    return nextDynamicTriangleBucket(std::max(activeTris, minFloor));
+}
+
 struct SectionGeometrySplit
 {
     std::vector<Vertex> opaque;
@@ -2544,6 +2715,30 @@ struct BloomMip
     uint32_t height = 0u;
 };
 
+// Prefilter pass push constant (28 bytes, matches bloom_prefilter.comp BloomPrefilterPush)。
+// 曝光来自 AeState.exposureEV（AE 实际施加的 EV），push 里只放手动 EV 与增益。
+struct BloomPrefilterPush
+{
+    float manualEV;
+    float gainR;
+    float gainG;
+    float gainB;
+    float threshold;
+    float softKnee;
+    float fireflyClamp;
+};
+static_assert(sizeof(BloomPrefilterPush) == 28u,
+    "BloomPrefilterPush must stay 28 bytes (shader-side layout)");
+
+// Upsample pass push constant (8 bytes, matches bloom_upsample.comp BloomUpsamplePush).
+struct BloomUpsamplePush
+{
+    float filterRadius;
+    float tentMix;
+};
+static_assert(sizeof(BloomUpsamplePush) == 8u,
+    "BloomUpsamplePush must stay 8 bytes (shader-side layout)");
+
 // 合成 pass 的 push constant（4 字节，与 bloom_composite.comp 的 BloomCompositePush 对齐）。
 struct BloomCompositePush
 {
@@ -2552,7 +2747,8 @@ struct BloomCompositePush
 static_assert(sizeof(BloomCompositePush) == 4u,
     "BloomCompositePush must stay 4 bytes (shader-side layout)");
 
-
+// RCAS 已融合进 rr_display_post.comp（2026-11-29），独立 rr_rcas.comp pass 退役；
+// g_rcasOutputImage 仍作为锐化时的写目标保留。
 inline constexpr uint32_t DYNAMIC_LIGHT_MAX_RECORDS = 128u;
 struct DynamicLightRecord
 {
@@ -2685,20 +2881,7 @@ struct VolRestirCompositePushConstants
     int32_t grid[4];
 };
 
-// =====================================================
-// 2026-09-30 大气重写（方案 A）：Bruneton 预计算 LUT 资源。
-// LUT：transmittance 256×64、irradiance/deltaIrradiance 64×16、
-// 散射 3D 256×128×32（scattering/singleMie = rgba32f 累加，
-// delta 四件 = rgba16f 中间）。启动时一次性执行 22 个 pass 派发，
-// 此后 sky_atmosphere.comp 只读采样。开关：设置里的「物理天空」
-// （skyParams1.y）ON = Bruneton、OFF = 旧 legacy 渐变。
-// =====================================================
-struct BrunetonLutImage {
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkImageView sampledView = VK_NULL_HANDLE;
-    VkImageView storageView = VK_NULL_HANDLE;
-};
+// Water FFT constants follow
 // 2026-11-15：256 -> 512。k 映射（waterFftWaveVector）的波数步长固定为
 // K_SPAN/1024，与 N 无关 ⇒ N 加倍后 Nyquist 加倍：涌浪最小波长 2.6 -> 1.3 格、
 // 细节瓦片（32 格）0.65 -> 0.32 格 —— 用户要求"再加些细的法线"的落实点，
@@ -2949,7 +3132,23 @@ void destroyGeomGpuTimestampResources();
 void resetGeomGpuTimestampWindow();
 uint32_t beginGeomGpuTimestamp(VkCommandBuffer cmd);
 void markGeomGpuTimestamp(VkCommandBuffer cmd, uint32_t slot, uint32_t pointIndex);
-void commitGeomGpuTimestamp(uint32_t slot, uint64_t frameSerial);
+struct GeomBlasDiagMeta
+{
+    uint32_t sectionCount = 0u;
+    uint32_t buildCount = 0u;
+    uint32_t updateCount = 0u;
+    uint32_t totalTris = 0u;
+    uint64_t topKey = 0ull;
+    uint32_t topTris = 0u;
+    uint32_t topActiveTris = 0u;
+    bool topIsUpdate = false;
+    bool topDynamicRing = false;
+};
+void commitGeomGpuTimestamp(
+    uint32_t slot,
+    uint64_t frameSerial,
+    const GeomBlasDiagMeta& meta = GeomBlasDiagMeta{}
+);
 void pollGeomGpuTimestampWindow(
     double& outAvgTotalMs,
     double& outMaxTotalMs,
@@ -3045,6 +3244,7 @@ float effectiveCloudFarFadeDistance();
 void populateCloudParams(float* params);
 void populateSkyParams(float* params);
 void populateSkyModelParams(float* params);
+void populateAtmoParams(float* p0, float* p1, float* p2);
 // 2026-11-16 月光两旋钮（x = 地板 y = 白天月亮亮度 z = 有效性标记 1）
 void populateMoonParams(float* params);
 // 2026-11-16 雾外观（x = 形态强度 y = 晨雾峰值倍率）
@@ -3221,7 +3421,8 @@ void pbrDownsampleLevelBySprite(
     const uint8_t* prev, uint32_t prevW, uint32_t prevH,
     uint8_t* cur, uint32_t curW, uint32_t curH,
     uint32_t level,
-    std::vector<uint8_t>& written);
+    std::vector<uint8_t>& written,
+    bool isSpecular = false);
 void uploadPbrSpriteMippedToVRAM(
     void* pixels, uint32_t width, uint32_t height,
     VkImage& image, VkDeviceMemory& memory, VkImageView& view);
@@ -3250,18 +3451,15 @@ bool tlasKeepBoxEnabled();
 float tlasNearGuardBlocks();
 void mat4Mul(const float a[16], const float b[16], float out[16]);
 bool mat4Invert(const float in[16], float out[16]);
-void createSDRPostPipeline();
-void updateSDRPostDescriptor();
+// 显示后处理（2026-11-29 重写）：SDR / HDR10 共用一条 rr_display_post.comp 管线，
+// push.outputEncoding 选择末端编码；参数走 PostDisplayUbo（binding 5）。
+void createDisplayPostPipeline();
+void updateDisplayPostDescriptor();
 void bakeAces2Lut3DIfNeeded(VkCommandBuffer cmd);
-void createHDRPostPipeline();
 void createAeStateBuffers();
 void createAutoExposurePipeline();
 // 2026-11-15：把深度与云 resolve 绑到测光直方图（视图变化时才重写）。
 void updateAeHistogramMeteringBindings();
-void createHDREncodePipeline();
-void updateHDREncodeDescriptor();
-void createHDR10OutputImage(uint32_t width, uint32_t height);
-void destroyHDREncodeResources();
 void destroyFGImage(
     VkImage& image,
     VkDeviceMemory& memory,
@@ -3400,7 +3598,8 @@ void packSectionSplitBucketsLocked(
     SectionGeometrySplit& split);
 void geometryCaptureSectionLocked(
     uint64_t spatialSectionKey,
-    SectionGeometrySplit& split
+    SectionGeometrySplit& split,
+    const std::unordered_set<uint64_t>* dynamicClassFilter = nullptr
 );
 bool dirtySectionNearestOrderEnabled();
 void geometryCaptureWorkerLoop();
@@ -3478,7 +3677,8 @@ bool acquireSectionMemory(
     VkDeviceSize& outChunkBytes,
     uint32_t& outSlabIndex,
     uint32_t& outChunkIndex,
-    uint32_t maxChunkWasteLog2 = 32u);
+    uint32_t maxChunkWasteLog2 = 32u,
+    bool allowColdSlabAlloc = true);
 void releaseSectionMemory(
     uint32_t slabIndex,
     uint32_t chunkIndex);
@@ -3534,6 +3734,17 @@ bool createSectionOpacityMicromap(
     const OmmCutoutInput& input
 );
 bool sectionBLASRefitEnabled();
+bool sectionDynamicBlasRingEnabled();
+bool tryFindRebarDeviceLocalMemoryType(
+    VkPhysicalDevice pd,
+    uint32_t filter,
+    uint32_t& outTypeIndex);
+void writeDynamicRingVerticesDirect(
+    RTSectionAS& section,
+    RTSectionAS::DynamicBlasRingSlot& slot,
+    std::span<const Vertex> vertices,
+    std::span<const float> vertexMotion,
+    bool fullTailPad);
 bool sectionIndexedTerrainEnvEnabled();
 VkDeviceAddress sectionQuadIndexAddress();
 bool sectionUsesPackedVertices(
@@ -3655,6 +3866,9 @@ void destroyBloomResources();
 void createBloomMipImage(BloomMip& mip, uint32_t width, uint32_t height);
 void createBloomResources(uint32_t outputWidth, uint32_t outputHeight);
 void recordBloom(VkCommandBuffer cmd);
+void destroyRcasResources();
+bool ensureRcasOutputImage(uint32_t width, uint32_t height);
+void bindDisplayPostWriteTarget(VkImageView targetView);
 void createDLSSOutputImage(uint32_t width,uint32_t height);
 void destroyLocalLightGpuBuffer();
 void destroyLocalLightGridGpuBuffer();
@@ -4038,14 +4252,6 @@ void destroyVolumetricCloudResources();
 void updateSkyAtmosphereStarMapDescriptor();
 void updateSkyAtmosphereEndSkyAtlasDescriptor();
 void updateSkyRayDescriptors();
-void destroyBrunetonResources();
-void createBrunetonLutImage(BrunetonLutImage& dst, VkImageType type,
-    uint32_t width, uint32_t height, uint32_t depth, VkFormat format);
-void destroyBrunetonLutImage(BrunetonLutImage& img);
-void releaseBrunetonPrecomputeOnlyLuts();
-void createBrunetonResources();
-void recordBrunetonPrecompute(VkCommandBuffer cmd);
-void executeBrunetonPrecompute();
 void createSkyAtmosphereResources();
 void createSkyAtmospherePipeline();
 void recordSkyAtmosphere(VkCommandBuffer cmd);
@@ -4226,7 +4432,8 @@ void vramSectionCenterFromSpatialKey(
 bool vramWorldHeightSection(uint64_t spatialKey);
 int64_t geometryPreLoopLockWaitMs();
 bool rebuildWorldGeometry(
-    size_t maxSectionUpdates = std::numeric_limits<size_t>::max()
+    size_t maxSectionUpdates = std::numeric_limits<size_t>::max(),
+    bool handOnlyDynamic = false
 );
 float DLSSHaltonValue(
     uint32_t index,
@@ -4801,6 +5008,11 @@ extern VkBuffer g_rrGuideRelaxCachedCamera;
 extern uint32_t g_rrGuideViewGeneration;
 extern uint32_t g_rrGuideRelaxCachedGeneration;
 extern std::atomic<float> g_rrFarCloudDistance;
+extern std::atomic<float> g_cloudFrameDeltaSec;
+extern std::atomic<float> g_cloudCurDlssJitterX;
+extern std::atomic<float> g_cloudCurDlssJitterY;
+extern std::atomic<bool> g_cloudMsCacheReady;
+extern std::atomic<bool> g_cloudMsCacheNeedsFullRebuild;
 extern std::atomic<bool> g_godRayEnabled;
 extern std::atomic<int> g_godRaySteps;
 extern std::atomic<int> g_godRayOcclusionSamples;
@@ -4820,6 +5032,32 @@ extern VkPipelineLayout g_skyAtmospherePipelineLayout;
 extern VkPipeline g_skyAtmospherePipeline;
 extern VkImageLayout g_skyScatteringLayout;
 extern VkImageLayout g_skyTransmittanceLayout;
+// 2026-12-01 Hillaire 2020 LUT（透过率 256×64 + 多次散射 32×32 + 空气透视 32×32×32）。
+extern VkImage g_hilTransmittanceImage;
+extern VkDeviceMemory g_hilTransmittanceMemory;
+extern VkImageView g_hilTransmittanceView;
+extern VkImage g_hilMultiScatterImage;
+extern VkDeviceMemory g_hilMultiScatterMemory;
+extern VkImageView g_hilMultiScatterView;
+extern VkImage g_skyAerialImage;
+extern VkDeviceMemory g_skyAerialMemory;
+extern VkImageView g_skyAerialView;
+extern VkImageLayout g_skyAerialLayout;
+extern VkSampler g_hilLutSampler;
+extern VkDescriptorSetLayout g_hilLutSetLayout;
+extern VkDescriptorSetLayout g_skyAerialSetLayout;
+extern VkDescriptorPool g_hilLutDescriptorPool;
+extern VkDescriptorSet g_hilTransmittanceSet;
+extern VkDescriptorSet g_hilMultiScatterSet;
+extern VkDescriptorSet g_skyAerialSet;
+extern VkPipelineLayout g_hilTransmittancePipelineLayout;
+extern VkPipelineLayout g_hilMultiScatterPipelineLayout;
+extern VkPipelineLayout g_skyAerialPipelineLayout;
+extern VkPipeline g_hilTransmittancePipeline;
+extern VkPipeline g_hilMultiScatterPipeline;
+extern VkPipeline g_skyAerialPipeline;
+void createHillaireLutResources();
+void destroyHillaireLutResources();
 extern VkImage g_waterCausticImage;
 extern VkDeviceMemory g_waterCausticMemory;
 extern VkImageView g_waterCausticView;
@@ -4861,7 +5099,9 @@ extern uint64_t g_vramRehydratedSections;
 
 extern VkBuffer g_tlasInstancesBuffer;
 extern VkDeviceMemory g_tlasInstancesMemory;
+extern void* g_tlasInstancesMapped;
 extern VkDeviceAddress g_tlasInstancesAddress;
+extern uint64_t g_terrainBlasMutationSerial;
 extern VkBuffer g_sectionVertexAddressBuffer;
 extern VkDeviceMemory g_sectionVertexAddressMemory;
 extern VkBuffer g_sectionVertexAddressStagingBuffer;
@@ -4990,15 +5230,15 @@ extern float g_nrdSmoothedFrameTimeMs;
 
 
 extern VkDescriptorPool
-    g_sdrPostDescriptorPool;
+    g_displayPostDescriptorPool;
 extern VkDescriptorSet
-    g_sdrPostDescriptorSet;
+    g_displayPostDescriptorSet;
 extern VkDescriptorSetLayout
-    g_sdrPostDescriptorSetLayout;
+    g_displayPostDescriptorSetLayout;
 extern VkPipelineLayout
-    g_sdrPostPipelineLayout;
+    g_displayPostPipelineLayout;
 extern VkPipeline
-    g_sdrPostPipeline;
+    g_displayPostPipeline;
 extern VkBuffer
     g_sdrAces2LutBuffer;
 extern VkDeviceMemory
@@ -5025,27 +5265,14 @@ extern bool
     g_sdrAces2Lut3DBaked;
 extern std::atomic<bool> g_hdrRequested;
 extern std::atomic<bool> g_hdrSurfaceSupported;
-extern VkDescriptorPool  g_hdrEncodeDescriptorPool;
-extern VkDescriptorSet   g_hdrEncodeDescriptorSet;
-extern VkDescriptorSetLayout g_hdrEncodeDescriptorSetLayout;
-extern VkPipelineLayout  g_hdrEncodePipelineLayout;
-extern VkPipeline        g_hdrEncodePipeline;
-extern VkImage        g_hdr10Image;
-extern VkDeviceMemory g_hdr10Memory;
-extern VkImageView    g_hdr10View;
-extern VkImageLayout  g_hdr10Layout;
-extern uint32_t       g_hdr10Width;
-extern uint32_t       g_hdr10Height;
-
-
-extern VkPipeline
-    g_hdrPostPipeline;
-extern bool
-    g_hdrPresentationWasActive;
-
+// 上一帧是否以 HDR10 呈现（切换时打印一次状态日志）。
+extern bool g_hdrPresentationWasActive;
 
 extern std::atomic_bool g_aeEnabled;
 extern std::atomic<float> g_aeCompensationEV;
+// 2026-11-28: per-tonemap 显示锚点补偿（定义见 State.cpp）。AE 的 key 按 Uchimura
+// 标定，切到 ACES2 等曲线会整体偏亮/偏暗，这里把差值折成 EV 补回去。
+float tonemapDisplayAnchorEV(int tonemapMode);
 extern float g_aeMinEV;
 extern float g_aeMaxEV;
 extern float g_aeAdaptUpRate;
@@ -5057,6 +5284,10 @@ extern VkDeviceMemory g_aeHistogramMemory;
 extern VkBuffer g_aeStateBuffer;
 extern VkDeviceMemory g_aeStateMemory;
 extern float* g_aeStateCpu;
+// 显示后处理 UBO（post set binding 5，208 B）：持久映射，逐帧覆写。
+extern VkBuffer g_postDisplayUboBuffer;
+extern VkDeviceMemory g_postDisplayUboMemory;
+extern PostDisplayUbo* g_postDisplayUboMapped;
 extern VkDescriptorSetLayout g_aeHistogramSetLayout;
 extern VkDescriptorPool g_aeHistogramPool;
 extern VkDescriptorSet g_aeHistogramSet;
@@ -5603,24 +5834,20 @@ extern std::atomic<float> g_waterCausticDispersion;
 extern std::atomic<float> g_waterCausticDepthDiffusion;
 extern std::atomic<float> g_waterPhysicalPhase;
 extern std::atomic<float> g_sunDiskLuminance;
-extern std::atomic<float> g_sunHaloStrength;
 extern std::atomic<float> g_sunAngularDiameterDegrees;
 extern std::atomic<float> g_starIntensity;
-extern std::atomic<float> g_sunTintStrength;
-extern std::atomic<bool> g_skyScatterEnabled;
-extern std::atomic<float> g_skyScatterIntensity;
-extern std::atomic<float> g_ozoneStrength;
 extern std::atomic<float> g_cloudPowderStrength;
+extern std::atomic<float> g_cloudClusterBreakup;
+extern std::atomic<float> g_cloudOnlineResidual;
 
-// 2026-11-01 天空散射模型（0 = Bruneton 预计算 LUT，1 = Hillaire 结构）
-// + A 档辐亮度标定倍率。车道 = CameraUBO.skyModelParams.x / .y，
-// 设置界面经 Java_com_example_vulkan_NativeVulkan_setSkyModelSettings 下发。
-extern std::atomic<int> g_skyModel;
-extern std::atomic<float> g_skyModelScale;
-// 2026-11-01 追加两个大气可调项（车道 = CameraUBO.skyModelParams.z / .w）：
-//   g_skyNightAmbient = 夜间天空底光倍率（0 = 关，1 = 出厂）
-//   g_skyRainDim      = 雨天/雷暴天空压暗倍率（0 = 不压暗，1 = 出厂，>1 更狠）
-extern std::atomic<float> g_skyNightAmbient;
+// 2026-12-01 全物理 Hillaire 2020 大气运行期参数（CameraUBO.atmoParams0..2）
+extern std::atomic<float> g_atmoRayleighScale;
+extern std::atomic<float> g_atmoMieDensityScale;
+extern std::atomic<float> g_atmoMieAnisotropy;
+extern std::atomic<float> g_atmoOzoneScale;
+extern std::atomic<float> g_atmoMultiScatterScale;
+extern std::atomic<float> g_atmoAerialPerspectiveScale;
+extern std::atomic<float> g_atmoNightAirglowScale;
 extern std::atomic<float> g_skyRainDim;
 // 2026-11-16 月光两旋钮（车道 = CameraUBO.moonParams.x / .y），设置界面经
 // Java_com_example_vulkan_NativeVulkan_setMoonSettings 下发。
@@ -5941,6 +6168,7 @@ extern bool g_pbrBc7AllowForNextUpload;
 extern std::atomic<int>   g_postTonemapMode;
 extern std::atomic<float> g_postExposureStrength;
 extern std::atomic<float> g_postContrast;
+extern std::atomic<int>   g_postContrastCurve;
 extern std::atomic<float> g_postSaturation;
 extern std::atomic<float> g_postGamma;
 extern std::atomic<float> g_postGainR;
@@ -5953,6 +6181,14 @@ extern float              g_lastTlasCullForward[3];
 extern float              g_lastTlasCullPos[3];
 extern bool               g_lastTlasCullValid;
 extern std::atomic<float> g_postBloomStrength;
+extern std::atomic<float> g_postSharpenStrength;
+// 2026-11-29 色彩管理组（post 描述符集 binding 5 的 UBO，见 PostDisplayUbo）。
+extern std::atomic<float> g_colorManageKelvin;      // 白平衡色温 K（6500 = 中性）
+extern std::atomic<float> g_colorManageTint;        // 白平衡色调（+绿 / −洋红）
+extern std::atomic<float> g_hdrReferenceWhiteNits;  // HDR 纸白（SDR 白点），出厂 203
+extern std::atomic<float> g_hdrPeakNits;            // HDR 峰值亮度，出厂 1000
+extern std::atomic<float> g_gamutCompress;          // 出域软压缩强度 0..1
+extern std::atomic<float> g_postDitherScale;        // 输出抖动倍率 0..2（1 = 现状）
 extern std::atomic<float> g_cgExposureEV;
 extern std::atomic<float> g_cgBlackPoint;
 extern std::atomic<float> g_cgWhitePoint;
@@ -6023,6 +6259,7 @@ extern bool g_entityFrameOpen;
 extern bool g_particleFrameOpen;
 extern std::atomic<bool> g_entityRebuildRequested;
 extern std::atomic<bool> g_handRebuildRequested;
+extern std::atomic<bool> g_thirdPersonImmediateRebuild;
 
 // =====================================================
 // 2026-11-12 实例化第 2 步：**每实例变换**。
@@ -6086,6 +6323,7 @@ extern std::mutex g_visibleSectionKeysMutex;
 extern std::vector<uint64_t> g_visibleSectionKeys;
 extern std::atomic<uint32_t> g_visibleSectionKeyCount;
 extern std::unordered_set<uint64_t> g_dirtySectionKeys;
+extern std::unordered_set<uint64_t> g_dirtyDynamicClassKeys;
 extern std::atomic<bool> g_forceSectionASReset;
 extern std::atomic<bool> g_worldGeometryDirty;
 extern std::atomic<uint64_t> g_worldGeometryRevision;
@@ -6249,6 +6487,8 @@ constexpr VkDeviceSize VPT_LIGHT_GRID_BYTES =
     static_cast<VkDeviceSize>(VPT_LIGHT_GRID_CELLS) * VPT_LIGHT_GRID_SLOTS * 16u;
 extern VkBuffer g_vptLightGridBuffer;
 extern VkDeviceMemory g_vptLightGridMemory;
+extern VkBuffer g_vptLightGridBackBuffer;
+extern VkDeviceMemory g_vptLightGridBackMemory;
 extern VkPipeline g_vptLightGridPipeline;
 extern VkPipelineLayout g_vptLightGridPipelineLayout;
 extern VkPipeline g_vptRestirSpatialPipeline;
@@ -6370,11 +6610,19 @@ extern VkDescriptorSet g_bloomUpsampleSets[BLOOM_MIP_COUNT];
 extern VkDescriptorSet g_bloomCompositeSet;
 extern VkPipelineLayout g_bloomPrefilterPipelineLayout;
 extern VkPipelineLayout g_bloomBlurPipelineLayout;
+extern VkPipelineLayout g_bloomUpsamplePipelineLayout;
 extern VkPipelineLayout g_bloomCompositePipelineLayout;
 extern VkPipeline g_bloomPrefilterPipeline;
 extern VkPipeline g_bloomDownsamplePipeline;
 extern VkPipeline g_bloomUpsamplePipeline;
 extern VkPipeline g_bloomCompositePipeline;
+extern VkImage g_rcasOutputImage;
+extern VkDeviceMemory g_rcasOutputMemory;
+extern VkImageView g_rcasOutputView;
+extern uint32_t g_rcasOutputWidth;
+extern uint32_t g_rcasOutputHeight;
+extern VkImageLayout g_rcasOutputLayout;
+// RCAS 已融合进 rr_display_post.comp，只剩输出图；独立管线的描述符/布局/管线已退役。
 extern VkBuffer g_dynamicLightBuffer;
 extern VkDeviceMemory g_dynamicLightMemory;
 extern DynamicLightUpload g_dynamicLightUpload;
@@ -6437,10 +6685,13 @@ extern VkPipeline g_sharcCompactPipeline;
 extern bool g_sharcCompactPipelineFailed;
 extern VkPipeline g_k2MegaCompactPipeline;
 extern bool g_k2MegaCompactPipelineFailed;
+extern VkPipeline g_k2MatResolvePipeline;
+extern bool g_k2MatResolvePipelineFailed;
 // ④ K2-D 再拆分（默认开，ORION_K2_SPLIT2=0 回退 ③ 两腿）：K2-SUN + K2-LOC
 extern VkPipeline g_k1GlassPipeline;
 extern VkPipeline g_k2sunPipeline;
 extern VkPipeline g_k2sunAPipeline;
+extern VkPipeline g_k2WaterPipeline;
 extern VkPipeline g_k2sunBPipeline;
 extern VkPipeline g_k2locPipeline;
 extern VkPipeline g_k2locNeePipeline;
@@ -6457,6 +6708,10 @@ extern VkStridedDeviceAddressRegionKHR g_k2sunARaygenRegion;
 extern VkStridedDeviceAddressRegionKHR g_k2sunAMissRegion;
 extern VkStridedDeviceAddressRegionKHR g_k2sunAHitRegion;
 extern VkStridedDeviceAddressRegionKHR g_k2sunACallableRegion;
+extern VkStridedDeviceAddressRegionKHR g_k2WaterRaygenRegion;
+extern VkStridedDeviceAddressRegionKHR g_k2WaterMissRegion;
+extern VkStridedDeviceAddressRegionKHR g_k2WaterHitRegion;
+extern VkStridedDeviceAddressRegionKHR g_k2WaterCallableRegion;
 extern VkStridedDeviceAddressRegionKHR g_k2sunBRaygenRegion;
 extern VkStridedDeviceAddressRegionKHR g_k2sunBMissRegion;
 extern VkStridedDeviceAddressRegionKHR g_k2sunBHitRegion;
@@ -6553,6 +6808,7 @@ extern VkCommandPool g_rtDescriptorRingCmdPool;
 extern VkCommandBuffer g_rtDescriptorRingCmd;
 extern bool g_rtDescriptorRingReady;
 extern bool g_rtDescriptorRingLastPublishUsedRing;
+extern std::atomic<bool> g_worldResetPendingDescriptorSync;
 extern uint32_t g_rtDescriptorRingUsedMask;
 extern uint64_t g_rtDescriptorRingLastUsedFrame[RT_DESCRIPTOR_RING_SIZE];
 extern uint32_t g_rtDescriptorWrittenBindingCount[RT_DESCRIPTOR_MAX_BINDINGS];
@@ -6666,28 +6922,6 @@ extern float g_sunShadowFarBuiltPhase;
 extern float g_sunShadowFarBuiltCenter[3];
 extern uint64_t g_cloudSpvStampSeen;
 extern int g_cloudSpvWatchCountdown;
-extern BrunetonLutImage g_brTransmittance;
-extern BrunetonLutImage g_brIrradiance;
-extern BrunetonLutImage g_brDeltaIrradiance;
-extern BrunetonLutImage g_brScattering;
-extern BrunetonLutImage g_brSingleMie;
-extern BrunetonLutImage g_brDeltaRayleigh;
-extern BrunetonLutImage g_brDeltaMie;
-extern BrunetonLutImage g_brDeltaMultiple;
-extern BrunetonLutImage g_brDeltaScatteringDensity;
-extern VkSampler g_brLutSampler;
-extern VkDescriptorSetLayout g_brSetLayout;
-extern VkDescriptorPool g_brPool;
-extern VkDescriptorSet g_brSet;
-extern VkPipelineLayout g_brLayout;
-extern VkPipeline g_brPipelines[6];
-extern bool g_brPrecomputed;
-extern VkBuffer g_brReadbackBuffer;
-extern VkDeviceMemory g_brReadbackMemory;
-extern bool g_brPrecomputeOnlyReleased;
-extern VkImage g_brPlaceholderImage;
-extern VkDeviceMemory g_brPlaceholderMemory;
-extern VkImageView g_brPlaceholderView;
 extern VkImage g_waterFftStateImage;
 extern VkDeviceMemory g_waterFftStateMemory;
 extern VkImageView g_waterFftStateView;
@@ -6858,12 +7092,14 @@ struct RtxSectionBuildBufferPool
     RtxSectionBuildBufferSlot adopt(
         VkBuffer buffer,
         VkDeviceMemory memory,
-        VkDeviceSize bytes)
+        VkDeviceSize bytes,
+        void* mapped = nullptr)
     {
         RtxSectionBuildBufferSlot slot;
         slot.buffer = buffer;
         slot.memory = memory;
         slot.bytes = bytes;
+        slot.mapped = mapped;
         slot.inFlight = true;
 
         if(CPUPERF_STAGING_POOL_KEEP && slots.size() < keepSlots)
@@ -6896,6 +7132,12 @@ struct RtxSectionBuildBufferPool
 
         if(victim != slots.size())
         {
+            if(slots[victim].mapped != nullptr &&
+               slots[victim].memory != VK_NULL_HANDLE)
+            {
+                vkUnmapMemory(g_device, slots[victim].memory);
+                slots[victim].mapped = nullptr;
+            }
             if(slots[victim].buffer != VK_NULL_HANDLE)
             {
                 vkDestroyBuffer(g_device, slots[victim].buffer, nullptr);
@@ -6939,6 +7181,11 @@ struct RtxSectionBuildBufferPool
     {
         for(RtxSectionBuildBufferSlot& slot : slots)
         {
+            if(slot.mapped != nullptr && slot.memory != VK_NULL_HANDLE)
+            {
+                vkUnmapMemory(g_device, slot.memory);
+                slot.mapped = nullptr;
+            }
             if(slot.buffer != VK_NULL_HANDLE)
             {
                 vkDestroyBuffer(g_device, slot.buffer, nullptr);
@@ -6999,6 +7246,11 @@ struct RtxSectionBuildBufferPool
 
             RtxSectionBuildBufferSlot& slot = slots[index];
 
+            if(slot.mapped != nullptr && slot.memory != VK_NULL_HANDLE)
+            {
+                vkUnmapMemory(g_device, slot.memory);
+                slot.mapped = nullptr;
+            }
             if(slot.buffer != VK_NULL_HANDLE)
             {
                 vkDestroyBuffer(g_device, slot.buffer, nullptr);

@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// =============================================================================
+// sky_hil_transmittance.comp — Hillaire 2020 Transmittance LUT (256 x 64)
+// Runtime-parameterized via CameraUBO.atmoParams0..2.
+// =============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D transmittanceOut;
+layout(set = 0, binding = 2) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+#include "sky_hillaire_lut.glsl"
+
+const int TRANSMITTANCE_STEPS = 40;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(transmittanceOut);
+    if(pixel.x >= size.x || pixel.y >= size.y)
+    {
+        return;
+    }
+
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    float r;
+    float mu;
+    skyHilTransmittanceUvToParams(uv, r, mu);
+
+    float distance = skyHilDistanceToTop(r, mu);
+    vec3 opticalDepth = vec3(0.0);
+
+    if(distance > 0.0)
+    {
+        float stepLength = distance / float(TRANSMITTANCE_STEPS);
+        for(int i = 0; i < TRANSMITTANCE_STEPS; ++i)
+        {
+            float t = (float(i) + 0.5) * stepLength;
+            float radiusAtT = sqrt(max(r * r + t * t + 2.0 * r * mu * t, 0.0));
+            float altitude = radiusAtT - SKY_HIL_BOTTOM_KM;
+
+            vec3 sigmaR;
+            vec3 sigmaMs;
+            vec3 sigmaExt;
+            skyHilSampleMedium(atmo, altitude, sigmaR, sigmaMs, sigmaExt);
+            opticalDepth += sigmaExt * stepLength;
+        }
+    }
+
+    imageStore(transmittanceOut, pixel, vec4(exp(-opticalDepth), 1.0));
+}

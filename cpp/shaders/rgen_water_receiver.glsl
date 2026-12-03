@@ -376,6 +376,12 @@ const int   WATER_WALKER_STEPS_FAR      = 2;
 // A/B：-DWATER_WALKER_TRANSMIT_STEPS=1 回到旧档。
 #define WATER_WALKER_TRANSMIT_STEPS 4
 #endif
+#ifndef WATER_COLUMN_EXIT_FIX
+#define WATER_COLUMN_EXIT_FIX 1
+#endif
+#ifndef WATER_RECEIVER_SKY_GI
+#define WATER_RECEIVER_SKY_GI 1
+#endif
 
 int waterTransparentWalkerSteps(float lodDistance)
 {
@@ -565,7 +571,7 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
             currentDirection,
             10000.0,
             secondaryTraverseFlags(),
-            0xcfu,
+            (reflectionLobe ? 0xcfu : 0xcdu),
             step
         );
 #else
@@ -579,7 +585,7 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
                 currentDirection,
                 10000.0,
                 secondaryTraverseFlags(),
-                0xcfu,
+                (reflectionLobe ? 0xcfu : 0xcdu),
                 step
             );
         }
@@ -592,7 +598,7 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
             traceRayEXT(
                 topLevelAS,
                 secondaryTraverseFlags(),
-                0xcfu,
+                (reflectionLobe ? 0xcfu : 0xcdu),
                 0,
                 0,
                 0,
@@ -635,7 +641,7 @@ if(payload.hitDistance < 0.0)
             waterEntryDirection,
             10000.0,
             secondaryTraverseFlags(),
-            0xcfu,
+            (reflectionLobe ? 0xcfu : 0xcdu),
             step
         );
 #else
@@ -648,7 +654,7 @@ if(payload.hitDistance < 0.0)
                 waterEntryDirection,
                 10000.0,
                 secondaryTraverseFlags(),
-                0xcfu,
+                (reflectionLobe ? 0xcfu : 0xcdu),
                 step
             );
         }
@@ -661,7 +667,7 @@ if(payload.hitDistance < 0.0)
             traceRayEXT(
                 topLevelAS,
                 secondaryTraverseFlags(),
-                0xcfu,
+                (reflectionLobe ? 0xcfu : 0xcdu),
                 0,
                 0,
                 0,
@@ -714,6 +720,7 @@ if(payload.hitDistance < 0.0)
                     waterGILodDistance
                 );
 
+            g_useSoftSunDiskShadow = true;
             vec3 fallbackRadiance =
                 evaluateOpaqueSurfaceRadianceInMedium(
                     fallbackHitPos,
@@ -731,7 +738,9 @@ if(payload.hitDistance < 0.0)
                     payload.pomSelfShadow,
                     sunDirection,
                     true
-                ) +
+                );
+            g_useSoftSunDiskShadow = false;
+            fallbackRadiance +=
                 fallbackLocalDirect +
                 fallbackAlbedo *
                     evaluateDeterministicIndirectAmbient(fallbackHitNormal, waterSunVisibility);
@@ -1067,6 +1076,7 @@ if(hitMaterialId <= 0.5)
         g_captureDirectSunTrans = true;
         g_capturedDirectSunValid = false;
     }
+    g_useSoftSunDiskShadow = true;
     vec3 surfaceRadiance =
         evaluateOpaqueSurfaceRadianceInMedium(
             hitPos,
@@ -1080,6 +1090,7 @@ if(hitMaterialId <= 0.5)
             sunDirection,
             insideWater
         );
+    g_useSoftSunDiskShadow = false;
     if(captureSunForCaustics)
     {
         g_captureDirectSunTrans = false;
@@ -1094,6 +1105,140 @@ if(hitMaterialId <= 0.5)
         ? clamp(max(entrySunTrans.r, max(entrySunTrans.g, entrySunTrans.b)), 0.0, 1.0)
         : waterSunVisibility;
 
+#if WATER_RECEIVER_SKY_GI
+    vec3 waterRxIndirect;
+    if(!insideWater)
+    {
+        float rxSkyOpen = 0.65;
+        if(hitNormal.y < -0.25)
+        {
+            rxSkyOpen = 0.32;
+        }
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+        else
+        {
+            const vec3 rxSkyRayDir = normalize(
+                hitNormal * 0.35 + vec3(0.0, 0.85, 0.0));
+            rayQueryEXT rxSkyQuery;
+            rayQueryInitializeEXT(
+                rxSkyQuery,
+                topLevelAS,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                0x04u,
+                hitPos + hitNormal * 0.05,
+                0.02,
+                rxSkyRayDir,
+                48.0
+            );
+            while(rayQueryProceedEXT(rxSkyQuery)) {}
+            if(rayQueryGetIntersectionTypeEXT(rxSkyQuery, true) ==
+               gl_RayQueryCommittedIntersectionNoneEXT)
+            {
+                rxSkyOpen = 1.0;
+            }
+            else
+            {
+                const float skyHitDist =
+                    rayQueryGetIntersectionTEXT(rxSkyQuery, true);
+                rxSkyOpen = mix(0.18, 0.55, smoothstep(1.5, 16.0, skyHitDist));
+            }
+        }
+#endif
+        const vec3 rxSkyZenith =
+            samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+        vec3 rxSkyHemiDir = mix(hitNormal, vec3(0.0, 1.0, 0.0), 0.45);
+        rxSkyHemiDir.y = max(rxSkyHemiDir.y, 0.03);
+        const vec3 rxSkySample =
+            samplePhysicalClearSkyForAerialPerspective(normalize(rxSkyHemiDir));
+        const vec3 rxSkyGi = max(
+            mix(rxSkyZenith, rxSkySample, 0.55),
+            rxSkyZenith * 0.50);
+        const float rxHemiLift = mix(
+            0.68,
+            1.0,
+            clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        waterRxIndirect = hitAlbedo * (
+            rxSkyGi * (0.55 * 1.8) * rxSkyOpen * rxHemiLift +
+            evaluateDeterministicIndirectAmbient(hitNormal, rxSkyOpen)
+        );
+    }
+    else
+    {
+        float rxSkyOpen = skyOpenFactor;
+        const float waterColMax = max(
+            waterColumnFactor.r,
+            max(waterColumnFactor.g, waterColumnFactor.b));
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+        if(rxSkyOpen <= 0.05 && waterColMax > 0.05 &&
+           waterGILodDistance < 48.0 && hitNormal.y >= -0.25)
+        {
+            const vec3 rxSkyRayDir = normalize(
+                hitNormal * 0.35 + vec3(0.0, 0.85, 0.0));
+            rayQueryEXT rxSkyQuery;
+            rayQueryInitializeEXT(
+                rxSkyQuery,
+                topLevelAS,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                0x04u,
+                hitPos + hitNormal * 0.05,
+                0.02,
+                rxSkyRayDir,
+                48.0
+            );
+            while(rayQueryProceedEXT(rxSkyQuery)) {}
+            if(rayQueryGetIntersectionTypeEXT(rxSkyQuery, true) ==
+               gl_RayQueryCommittedIntersectionNoneEXT)
+            {
+                rxSkyOpen = 0.85;
+            }
+            else
+            {
+                const float skyHitDist =
+                    rayQueryGetIntersectionTEXT(rxSkyQuery, true);
+                rxSkyOpen = smoothstep(6.0, 20.0, skyHitDist) * 0.55;
+            }
+        }
+#endif
+        if(waterColMax > 0.01 && rxSkyOpen > 0.01)
+        {
+            const vec3 rxSkyZenith =
+                samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+            vec3 rxSkyHemiDir = mix(hitNormal, vec3(0.0, 1.0, 0.0), 0.45);
+            rxSkyHemiDir.y = max(rxSkyHemiDir.y, 0.03);
+            const vec3 rxSkySample =
+                samplePhysicalClearSkyForAerialPerspective(normalize(rxSkyHemiDir));
+            const vec3 rxSkyGi = max(
+                mix(rxSkyZenith, rxSkySample, 0.55),
+                rxSkyZenith * 0.50);
+            const float rxHemiLift = mix(
+                0.68,
+                1.0,
+                clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+            waterRxIndirect = hitAlbedo * (
+                rxSkyGi * 0.45 * rxSkyOpen * rxHemiLift * waterColumnFactor +
+                evaluateDeterministicIndirectAmbient(hitNormal, rxSkyOpen)
+            );
+        }
+        else
+        {
+            waterRxIndirect = hitAlbedo *
+                evaluateDeterministicIndirectAmbient(hitNormal, rxSkyOpen);
+        }
+    }
+    surfaceRadiance +=
+        evaluateVPTExactFaceDirectLighting(
+            hitPos,
+            hitNormal,
+            hitAlbedo
+        ) +
+        evaluateDynamicLightDeterministicDirect(
+            hitPos,
+            hitNormal,
+            hitAlbedo,
+            waterGILodDistance
+        ) +
+        waterRxIndirect;
+#else
     surfaceRadiance +=
         evaluateVPTExactFaceDirectLighting(
             hitPos,
@@ -1107,6 +1252,7 @@ if(hitMaterialId <= 0.5)
             waterGILodDistance
         ) +
         hitAlbedo * evaluateDeterministicIndirectAmbient(hitNormal, skyOpenFactor);
+#endif
 
 #if WATER_VOLUME_INSCATTER_V2
     return
@@ -1198,8 +1344,8 @@ if(hitMaterialId >= 2.5)
                 throughput * mix(mirrorBase, mirrorSky, mirrorFresnel);
         }
 
-        // 2026-11-27: 流水柱/阶梯水流内部相邻方块正面水片直穿（最多 2 次，不扣 Fresnel、不耗步数）。
-        if(!crossedTranslucent && insideWater && hitMaterialId < 1.5 && hitDistance < 2.5 && internalWaterSkips < 2)
+        // 2026-11-27: 流水柱/阶梯水流内部相邻方块正面水片直穿（最多 3 次，不扣 Fresnel、不耗步数）。
+        if(!crossedTranslucent && insideWater && hitMaterialId < 1.5 && hitDistance < 2.5 && internalWaterSkips < 3)
         {
             currentOrigin = hitPos + currentDirection * 0.005;
             ++internalWaterSkips;
@@ -1209,11 +1355,13 @@ if(hitMaterialId >= 2.5)
 
         if(!reflectionLobe && !crossedTranslucent)
         {
+#if !WATER_COLUMN_EXIT_FIX
             if(insideWater && payload.hitDistance < 2.5 && currentDirection.y < -0.05)
             {
                 currentOrigin = hitPos + currentDirection * 0.005;
                 continue;
             }
+#endif
 #ifndef WATER_FLOATING_EXIT_CONTINUE
 #define WATER_FLOATING_EXIT_CONTINUE 1
 #endif
@@ -1486,8 +1634,17 @@ if(hitMaterialId >= 2.5)
         return accumulatedWaterScattering +
             throughput * WATER_SCATTER_COLOR * getSurfaceAmbientRadiance() * 0.6;
     }
+#if WATER_COLUMN_EXIT_FIX
+    return accumulatedWaterScattering +
+        throughput * mix(
+            getSurfaceAmbientRadiance() * 0.5,
+            samplePhysicalClearSkyForAerialPerspective(currentDirection),
+            smoothstep(-0.08, 0.12, currentDirection.y)
+        );
+#else
     return accumulatedWaterScattering +
         throughput * getSurfaceAmbientRadiance() * 0.5;
+#endif
 }
 
 // =====================================================

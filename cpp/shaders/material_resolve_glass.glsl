@@ -170,8 +170,8 @@ float dhLodMaterial =
     isDhLod
         ? clamp(round(-voxyLodMarker) - 3.0, 0.0, 15.0)
         : 0.0;
-bool isVoxyLod = !isDhLod && voxyLodMarker < -0.5;
-bool isVoxyEmissive = !isDhLod && voxyLodMarker < -1.5;
+bool isVoxyLod = (instanceRole == LOD_ROLE_VOXY_LOD);
+bool isVoxyEmissive = isVoxyLod && (voxyLodMarker < -1.5);
     vec4 c0 = vec4(v0.r, v0.g, v0.b, v0.a);
     vec4 c1 = vec4(v1.r, v1.g, v1.b, v1.a);
     vec4 c2 = vec4(v2.r, v2.g, v2.b, v2.a);
@@ -258,14 +258,32 @@ bool isVoxyEmissive = !isDhLod && voxyLodMarker < -1.5;
         // 次表面通道，用高粗糙近似树叶的孔隙感。
         bool isVoxyLeaves = materialId > 3.5 && materialId < 4.5;
 
+        vec3 voxyHitPosition = rayOrigin + rayDirection * hitT;
         vec3 fixedNormal = dot(geoNormal, rayDirection) > 0.0
             ? -geoNormal : geoNormal;
-        vec3 voxyAlbedo = voxyLodAlbedo(
+        if(voxyWaterSurface)
+        {
+            WaterWaveSurface voxyWave =
+                evaluateWaterWaveSurface(
+                    voxyHitPosition.xz,
+                    voxyHitPosition.y
+                );
+            fixedNormal = dot(voxyWave.normal, geoNormal) < 0.0
+                ? -voxyWave.normal
+                : voxyWave.normal;
+            if(dot(fixedNormal, rayDirection) > 0.0)
+            {
+                fixedNormal = -fixedNormal;
+            }
+        }
+        vec3 voxyAlbedo = voxyLodAlbedoTiled(
             voxyMipShade,
             texCoord,
             vec2(v0.u, v0.v),
             vec2(v1.u, v1.v),
             vec2(v2.u, v2.v),
+            voxyHitPosition,
+            geoNormal,
             voxyLodMip(pos0, pos1, geoNormal),
             interpColor.rgb
         );
@@ -858,6 +876,9 @@ int glassVertexFlags =
 const bool isFlatGlassWindow =
     isGlassSurface &&
     (glassVertexFlags & 16) != 0;
+const bool isArchitecturalFlatGlass =
+    isGlassSurface &&
+    (materialId < 2.15);
 
 // =====================================================
 // 2026-10-28：玻璃**默认不做 POM 位移**
@@ -1150,7 +1171,8 @@ if(!isWaterMaterial)
 // 布尔量，所以一处退档就够。
 bool hasNormalData =
     hasPBRNormalData &&
-    !isFlatGlassWindow;
+    !isFlatGlassWindow &&
+    !isArchitecturalFlatGlass;
 
 
 vec3 worldNormal =
@@ -1314,8 +1336,9 @@ float emissiveAlpha =
 
 if(!isWaterMaterial)
 {
-    emissiveAlpha =
-        texelFetch(
+    emissiveAlpha = (specularSample.a >= 1.0)
+        ? 1.0
+        : texelFetch(
             specularAtlas,
             emissiveTexel,
             0
@@ -1380,24 +1403,8 @@ else
 }
 
 
-// A : emissive
-// 254 = 100%
-// 255 = ignored / no emissive
-int emissiveCode =
-    int(
-        round(
-            emissiveAlpha * 255.0
-        )
-    );
-
-float emission =
-    emissiveCode >= 255
-        ? 0.0
-        : clamp(
-            float(emissiveCode) / 254.0,
-            0.0,
-            1.0
-        );
+// A : inverted linear LabPBR emissive (255 = 0%, 0 = 100%, converted on upload)
+float emission = clamp(1.0 - emissiveAlpha, 0.0, 1.0);
 payload.hitDistance = hitT;
 payload.parallaxRayTravel =
     parallaxHit.valid
@@ -1685,12 +1692,20 @@ if(t12IsGlass)
 #ifndef VPT_GLASS_CLEAR_FILTER_ALPHA
 #define VPT_GLASS_CLEAR_FILTER_ALPHA 1
 #endif
+#ifndef VPT_GLASS_CLEAR_NO_FACE_SHADE
+#define VPT_GLASS_CLEAR_NO_FACE_SHADE 1
+#endif
+#ifndef VPT_GLASS_CLEAR_PURE_TRANSMISSION
+#define VPT_GLASS_CLEAR_PURE_TRANSMISSION 1
+#endif
     payload.albedoPacked = packAlbedoUnorm(
         (VPT_GLASS_CLEAR_FILTER_ALPHA != 0 &&
             materialId < 2.05 &&
             glassVertexFactorIsFaceShade(interpColor.rgb))
-            ? mix(vec3(1.0), atlasSpriteSample.rgb, atlasSpriteSample.a) *
-              interpColor.rgb
+            ? (VPT_GLASS_CLEAR_PURE_TRANSMISSION != 0
+                ? vec3(1.0)
+                : (mix(vec3(1.0), atlasSpriteSample.rgb, atlasSpriteSample.a) *
+                   (VPT_GLASS_CLEAR_NO_FACE_SHADE != 0 ? vec3(1.0) : interpColor.rgb)))
             : glassPaneTransmissionColor(
                 atlasSpriteSample.rgb,
                 interpColor.rgb
@@ -1750,7 +1765,8 @@ else
 {
     payload.state = makeHitState(
         getRayPurpose(payload.state), RT_HIT_TRANSLUCENT,
-        RT_WATER_NONE, true, glassBottomFace,
+        hitBackFace ? RT_WATER_WATER_TO_AIR : RT_WATER_AIR_TO_WATER,
+        true, glassBottomFace,
         uint(getTransparentProfileFromRawMaterialId(materialId))
     );
 

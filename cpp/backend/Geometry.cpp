@@ -1152,7 +1152,8 @@ void packSectionSplitBucketsLocked(
 //（forceReset）在半透明混装层上漏了 marker-1 水分离（整层按 alpha 处理），已随之修正。
 void geometryCaptureSectionLocked(
     uint64_t spatialSectionKey,
-    SectionGeometrySplit& split
+    SectionGeometrySplit& split,
+    const std::unordered_set<uint64_t>* dynamicClassFilter
 )
 {
     // =======================================================================
@@ -1172,9 +1173,14 @@ void geometryCaptureSectionLocked(
 
     for(uint64_t layerIndex = 0ull; layerIndex < 16ull; ++layerIndex)
     {
-        auto layerIt = g_chunkMeshes.find(
-            (layerIndex << 60ull) | spatialSectionKey
-        );
+        const uint64_t fullKey = (layerIndex << 60ull) | spatialSectionKey;
+        if(dynamicClassFilter != nullptr &&
+           isDynamicBlasClass(fullKey) &&
+           dynamicClassFilter->find(fullKey) == dynamicClassFilter->end())
+        {
+            continue;
+        }
+        auto layerIt = g_chunkMeshes.find(fullKey);
         if(layerIt == g_chunkMeshes.end())
         {
             continue;
@@ -2134,7 +2140,7 @@ void geometryCaptureWorkerLoop()
                             continue;
                         }
 
-                        if(key == ENTITY_RT_SPATIAL_KEY)
+                        if(isDynamicSpatialKey(key))
                         {
                             continue;
                         }
@@ -3391,9 +3397,16 @@ uint32_t sectionRoleOf(const RTSectionAS& section)
     // （geometryCaptureSectionLocked 跳 DH 键）结构性保证：DH 键的 BLAS
     // 根本不会被创建，writeSectionRoleSlot 因此不会被 DH 节调用，本函数
     // 不会遇到 DH 键。旗标关闭时行为与改前逐位一致（本注释不改变行为）。
-    if((section.sectionKey & ~SPATIAL_SECTION_KEY_MASK) == SECTION_AS_CLASS_HAND)
+    const uint64_t geometryClass = section.sectionKey & ~SPATIAL_SECTION_KEY_MASK;
+    if(geometryClass == SECTION_AS_CLASS_HAND)
     {
         return SECTION_ROLE_HAND;
+    }
+    if(geometryClass == SECTION_AS_CLASS_ENTITY ||
+       geometryClass == SECTION_AS_CLASS_LOCAL_PLAYER ||
+       geometryClass == SECTION_AS_CLASS_PARTICLE)
+    {
+        return SECTION_ROLE_TERRAIN;
     }
 
     const bool lodSpatialKey =
@@ -3407,7 +3420,12 @@ uint32_t sectionRoleOf(const RTSectionAS& section)
     const uint64_t instanceSpatialKey =
         section.sectionKey & SPATIAL_SECTION_KEY_MASK;
 
-    return isDhLodSpatialKey(instanceSpatialKey)
-        ? SECTION_ROLE_DH_FAR
-        : SECTION_ROLE_VOXY_LOD;
+    if(isDhLodSpatialKey(instanceSpatialKey))
+    {
+        return SECTION_ROLE_DH_FAR;
+    }
+
+    return g_voxyLodSpatialOwners.find(instanceSpatialKey) != g_voxyLodSpatialOwners.end()
+        ? SECTION_ROLE_VOXY_LOD
+        : SECTION_ROLE_TERRAIN;
 }

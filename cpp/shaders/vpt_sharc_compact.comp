@@ -80,7 +80,12 @@ bool computeRtLodDiffuseGiEnabled(ivec2 pixelCoord, float primaryHitDistance)
         cam.frameCount * 83492791u;
     const uint rtLodRandom = pcgHash(rtLodState);
 
+#ifndef ORION_GI_DISTANCE_TIER
+#define ORION_GI_DISTANCE_TIER 0
+#endif
+
     bool enabled = false;
+#if ORION_GI_DISTANCE_TIER
     if(rtLodDistance < 64.0 * tierScale)
     {
         enabled = true;
@@ -105,6 +110,9 @@ bool computeRtLodDiffuseGiEnabled(ivec2 pixelCoord, float primaryHitDistance)
     {
         enabled = ((rtLodRandom >> 7u) & 1u) == 0u;
     }
+#else
+    enabled = true;
+#endif
 
     if(cam.giRayParams.x > 0.5f)
     {

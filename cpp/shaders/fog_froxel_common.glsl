@@ -209,8 +209,15 @@ float fogFbm3D(vec3 p)
     return a * 0.67 + b * 0.33;
 }
 
+// 2026-11-30（天空"远处地形剪影"单帧闪现回归回退）：FOG_EDGE_GHOST_FIX 整链
+// （density/light/composite/apply）于 11-27 becb063 引入——正落在用户给的三天
+// 回归窗口。机制：天空像素（miss，lookupDistance 巨大）的 farValid=smoothstep
+// 全零 ⇒ 4-tap 权重全零 ⇒ 走 bestFog fallback，选中"低头穿过雾层"的稠密 tile
+//（fog.a≈0.03）⇒ fog_screen_apply 的 scene.rgb*fog.a 把天空 2.5 压到 0.08；
+// froxel tile≈4×4 屏幕像素 ⇒ 暗色折线/阶梯带；w 抖动逐帧旋转 ⇒ 闪电状闪现。
+// A/B：-DFOG_EDGE_GHOST_FIX=1 恢复新链（定罪后另行设计正确的 fallback）。
 #ifndef FOG_EDGE_GHOST_FIX
-#define FOG_EDGE_GHOST_FIX 1
+#define FOG_EDGE_GHOST_FIX 0
 #endif
 
 // Bidirectional depth weight for 2x2 froxel bilinear lookup:

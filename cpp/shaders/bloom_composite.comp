@@ -19,17 +19,20 @@ void main()
         return;
     }
 
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 sceneSize = imageSize(sceneImage);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 sceneSize = imageSize(sceneImage);
     if(any(greaterThanEqual(pixel, sceneSize)))
     {
         return;
     }
 
-    vec2 uv = (vec2(pixel) + 0.5) / vec2(sceneSize);
-    vec3 bloom = textureLod(bloomImage, uv, 0.0).rgb;
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(sceneSize);
+    const vec3 bloom = textureLod(bloomImage, uv, 0.0).rgb;
+    vec3 safeBloom = mix(bloom, vec3(0.0), isnan(bloom));
+    safeBloom = mix(safeBloom, vec3(0.0), isinf(safeBloom));
+    safeBloom = max(safeBloom, vec3(0.0));
 
     vec4 scene = imageLoad(sceneImage, pixel);
-    scene.rgb += bloom * bloomPush.strength;
+    scene.rgb += safeBloom * (bloomPush.strength * 0.48);
     imageStore(sceneImage, pixel, scene);
 }

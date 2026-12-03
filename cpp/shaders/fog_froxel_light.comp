@@ -35,6 +35,8 @@ layout(set = 0, binding = 16) uniform accelerationStructureEXT fogTlas;
 layout(rgba16f, set = 0, binding = 18) uniform readonly image3D fogDensityRead;
 layout(rgba16f, set = 0, binding = 23) uniform writeonly image3D fogLightOut;
 layout(set = 0, binding = 26) uniform sampler3D fogLightHistory;
+layout(set = 0, binding = 29) uniform sampler2D skyScatteringLut;
+layout(set = 0, binding = 31) uniform sampler2D skyTransmittanceLut;
 
 layout(push_constant) uniform FogFroxelPush
 {
@@ -42,9 +44,9 @@ layout(push_constant) uniform FogFroxelPush
 } pc;
 
 #include "fog_froxel_common.glsl"
-#include "sky_model_common.glsl"
+#include "sky_hillaire_lut.glsl"
 #include "sky_sun_common.glsl"
-#include "clear_sky_aerial.glsl"
+#include "sky_model_common.glsl"
 #include "local_light_grid_common.glsl"
 
 layout(std430, binding = 30, set = 0) readonly buffer FogDynamicLightBuffer
@@ -875,6 +877,9 @@ void main()
 
         if(isOverworld)
         {
+            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+            float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+
             const vec3 sunDir0 = sunDirection();
             const float sunElevation = sunDir0.y;
             const vec3 moonDir0 = moonEclipticDirectionAt(
@@ -885,18 +890,20 @@ void main()
             const bool isSun = skyDirectIsSun(sunElevation);
             const vec3 lightDir = normalize(isSun ? sunDir0 : moonDir0);
 
+            const vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, sunDir0.y);
+            const vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, moonDir0.y);
             const vec3 directColor = isSun
-                ? skyModelSunColorContinuous(sunDir0, 0.85)
-                : skyModelMoonColor(-moonDir0.y);
+                ? sunT
+                : (moonT * skyModelMoonColor(-moonDir0.y));
 
             const float moonElev01 = clamp(moonDir0.y / 0.81915204429, 0.0, 1.0);
             const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
             const float directEnergy = isSun
-                ? (2.4 * sunDirectAmt * mix(1.0, 0.25, rain))
-                : (2.4 * (0.055 / 1.22077458876) * moonElev01 * moonDirectAmt * moonPhaseDim);
+                ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmt * mix(1.0, 0.25, rain))
+                : ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonElev01 * moonDirectAmt * moonPhaseDim);
 
             float sunVis = 0.0;
-            const float goldenWeight = isSun ? skySunGoldenHourWeight(sunElevation) : 0.0;
+            const float goldenWeight = isSun ? (1.0 - smoothstep(0.0, 0.25, max(sunElevation, 0.0))) : 0.0;
 
             // 1) Direct Sun / Moon volumetric lighting with exact view LOS + sun RT occlusion.
             if(directEnergy > 1.0e-5 && lightDir.y > 0.01)
@@ -981,41 +988,26 @@ void main()
                 }
             }
 #endif
-            const float dayAmt = smoothstep(-0.08, 0.22, sunElevation);
-            const vec3 baseSkyAmbient = mix(vec3(0.035, 0.050, 0.105), vec3(0.36, 0.48, 0.70), dayAmt);
-            const float skyAmbientMix = clamp(cam.fogExtrasParams.z * 0.72, 0.0, 0.72) *
-                localSkyOpenness * mix(0.35, 1.0, geomVis);
-            vec3 skyAmbient = baseSkyAmbient;
-            if(skyAmbientMix > 0.001)
+            const vec3 zenithInscatter = max(textureLod(skyScatteringLut,
+                skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
+            const vec2 orthoXZ = dot(lightDir.xz, lightDir.xz) > 1.0e-6
+                ? normalize(vec2(-lightDir.z, lightDir.x))
+                : vec2(1.0, 0.0);
+            const vec3 orthoDir = normalize(vec3(orthoXZ.x, 0.28, orthoXZ.y));
+            const vec3 orthoInscatter = max(textureLod(skyScatteringLut,
+                skyLutDirectionToUv(orthoDir), 0.0).rgb, vec3(0.0));
+            const vec3 isoSkyInscatter = mix(orthoInscatter, zenithInscatter, 0.45);
+            vec3 skyAmbient = isoSkyInscatter;
+            if(sunVis > 0.001)
             {
-                const float elevMag = clamp(abs(sunElevation) / 0.81915204429, 0.0, 1.0);
-                const float skyScale = mix(0.08, 1.0, dayAmt) * elevMag;
-                const float weatherFactor = mix(1.0, 0.25, rain);
-                const vec3 zenithInscatter = clearSkyInscatter(
-                    vec3(0.0, 1.0, 0.0), sunElevation, lightDir, directColor, skyScale,
-                    weatherFactor, vec3(1.0));
-                const vec2 orthoXZ = dot(lightDir.xz, lightDir.xz) > 1.0e-6
-                    ? normalize(vec2(-lightDir.z, lightDir.x))
-                    : vec2(1.0, 0.0);
-                const vec3 orthoDir = normalize(vec3(orthoXZ.x, 0.28, orthoXZ.y));
-                const vec3 orthoInscatter = clearSkyInscatter(
-                    orthoDir, sunElevation, lightDir, directColor, skyScale,
-                    weatherFactor, vec3(1.0));
-                const vec3 isoSkyInscatter = mix(orthoInscatter, zenithInscatter, 0.45);
-                vec3 atmInscatter = isoSkyInscatter;
-                if(sunVis > 0.001)
-                {
-                    const vec3 horizonDir = normalize(vec3(worldDir.x, max(worldDir.y, 0.12), worldDir.z));
-                    const vec3 dirSkyInscatter = clearSkyInscatter(
-                        horizonDir, sunElevation, lightDir, directColor, skyScale,
-                        weatherFactor, vec3(1.0));
+                const vec3 horizonDir = normalize(vec3(worldDir.x, max(worldDir.y, 0.12), worldDir.z));
+                const vec3 dirSkyInscatter = max(textureLod(skyScatteringLut,
+                    skyLutDirectionToUv(horizonDir), 0.0).rgb, vec3(0.0));
 #if FOG_INDOOR_OCCLUSION_FIX
-                    atmInscatter = mix(isoSkyInscatter, dirSkyInscatter, sunVis * localSkyOpenness);
+                skyAmbient = mix(isoSkyInscatter, dirSkyInscatter, sunVis * localSkyOpenness);
 #else
-                    atmInscatter = mix(isoSkyInscatter, dirSkyInscatter, sunVis);
+                skyAmbient = mix(isoSkyInscatter, dirSkyInscatter, sunVis);
 #endif
-                }
-                skyAmbient = mix(baseSkyAmbient, min(atmInscatter * 0.28, vec3(1.2)), skyAmbientMix);
             }
             // Rain shifts ambient toward cool overcast grey.
             const float ambLuma = dot(skyAmbient, vec3(0.2126, 0.7152, 0.0722));
@@ -1024,7 +1016,7 @@ void main()
             // Cave attenuation: outdoors = 1.0, deep underground = 0.10.
             const float effectiveOpenness = max(localSkyOpenness, geomVis * 0.25);
             const float caveAmbientGate = mix(0.10, 1.0, effectiveOpenness);
-            inScatter += skyAmbient * (ambientStrength * 0.48 * caveAmbientGate * hazeSigmaS);
+            inScatter += skyAmbient * (ambientStrength * 0.50 * caveAmbientGate * hazeSigmaS);
         }
         else if(isNether)
         {

@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// rr_display_post.comp —— 唯一的显示后处理（2026-11-29 重写）
+//
+// 取代 rr_sdr_post.comp + rr_hdr_encode.comp + 独立的 rr_rcas.comp pass：
+//   · SDR 与 HDR10 共用同一条 rr_display_post.comp / post_display_common.glsl，
+//     由 push 的 outputEncoding 选择末端编码（0 gamma / 1 PQ Rec.2020）。
+//   · RCAS 融合在本 pass 里（16×16 线程组 + 18×18 shared tile），对最终输出编码值
+//     做自适应锐化；sharpness = 0 时走无 shared 的快速路径。
+//   · 参数全部来自 UBO binding 5（PostDisplayUbo），push 只有 16 B 开关。
+//
+// binding 0 读 / binding 4 写。不锐化时两者可以是同一张图（原地逐像素改写）。
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "post_display_common.glsl"
+
+layout(binding = 4, set = 0, rgba16f)
+uniform writeonly image2D rrPostWriteImage;
+
+// Batch 0, sampled only on requested diagnostic frames (push.flags bit 0).
+// DEVICE_LOCAL atomics, followed by a non-blocking, event-guarded CPU readback.
+layout(binding = 6, set = 0, std430) buffer ColorProbe
+{
+    uint sceneBins[256];
+    uint exposedBins[256];
+    uint validSamples;
+    uint invalidSamples;
+    uint nearWhiteSamples;
+    uint outOfRangeSamples;
+    uint totalExposureEVBits;
+} colorProbe;
+
+uint colorProbeBin(float y)
+{
+    float t = clamp((log2(max(y, exp2(-16.0))) + 16.0) / 32.0, 0.0, 1.0);
+    return min(uint(t * 256.0), 255u);
+}
+
+void colorProbeSample(vec3 raw, vec3 beforeClamp, vec3 finalCode, ivec2 p)
+{
+    if((display.flags & 1) == 0 || (p.x & 7) != 0 || (p.y & 7) != 0) return;
+    if(p == ivec2(0))
+        colorProbe.totalExposureEVBits = floatBitsToUint(exposureEV + post.exposureParams.x);
+    if(any(isnan(raw)) || any(isinf(raw)))
+    {
+        atomicAdd(colorProbe.invalidSamples, 1u);
+        return;
+    }
+    const vec3 scene = max(raw, vec3(0.0));
+    vec3 exposed = scene * exp2(exposureEV + post.exposureParams.x);
+    exposed = mat3(post.wbColumn0.xyz, post.wbColumn1.xyz, post.wbColumn2.xyz) * exposed;
+    exposed = max(exposed, vec3(0.0)) * post.exposureParams.yzw;
+    atomicAdd(colorProbe.sceneBins[colorProbeBin(dot(scene, GRADE_LUMA))], 1u);
+    atomicAdd(colorProbe.exposedBins[colorProbeBin(dot(exposed, GRADE_LUMA))], 1u);
+    atomicAdd(colorProbe.validSamples, 1u);
+    if(any(greaterThanEqual(finalCode, vec3(0.999)))) atomicAdd(colorProbe.nearWhiteSamples, 1u);
+    if(any(lessThan(beforeClamp, vec3(0.0))) || any(greaterThan(beforeClamp, vec3(1.0))))
+        atomicAdd(colorProbe.outOfRangeSamples, 1u);
+}
+
+shared vec4 s_tile[18 * 18];
+
+void main()
+{
+    const ivec2 size = imageSize(rrSceneImage);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const float sharpness = clamp(display.sharpness, 0.0, 1.0);
+
+    if(sharpness <= 1.0e-4)
+    {
+        if(p.x >= size.x || p.y >= size.y)
+        {
+            return;
+        }
+        vec4 scene = imageLoad(rrSceneImage, p);
+        vec3 outRgb = postDisplayTransform(scene.rgb, p, size);
+        const vec3 beforeClamp = outRgb;
+        outRgb = clamp(outRgb + postOutputDither(uvec2(p)), vec3(0.0), vec3(1.0));
+        colorProbeSample(scene.rgb, beforeClamp, outRgb, p);
+        imageStore(rrPostWriteImage, p, vec4(outRgb, scene.a));
+        return;
+    }
+
+    const ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 16) - ivec2(1, 1);
+    const ivec2 maxCoord = max(size - ivec2(1), ivec2(0));
+    for(uint i = gl_LocalInvocationIndex; i < 18u * 18u; i += 256u)
+    {
+        const ivec2 local = ivec2(int(i % 18u), int(i / 18u));
+        const ivec2 sc = clamp(tileOrigin + local, ivec2(0), maxCoord);
+        vec4 raw = imageLoad(rrSceneImage, sc);
+        vec3 disp = clamp(postDisplayTransform(raw.rgb, sc, size), vec3(0.0), vec3(1.0));
+        s_tile[i] = vec4(disp, raw.a);
+    }
+    barrier();
+
+    if(p.x >= size.x || p.y >= size.y)
+    {
+        return;
+    }
+
+    // ---- FidelityFX RCAS（对输出编码值）------------------------------------
+    const ivec2 lp = ivec2(gl_LocalInvocationID.xy) + ivec2(1, 1);
+    const vec4 center = s_tile[lp.y * 18 + lp.x];
+    const vec3 e = center.rgb;
+    const vec3 b = s_tile[(lp.y - 1) * 18 + lp.x].rgb;
+    const vec3 d = s_tile[lp.y * 18 + (lp.x - 1)].rgb;
+    const vec3 f = s_tile[lp.y * 18 + (lp.x + 1)].rgb;
+    const vec3 h = s_tile[(lp.y + 1) * 18 + lp.x].rgb;
+
+    const vec3 mn4 = min(min(b, d), min(f, h));
+    const vec3 mx4 = max(max(b, d), max(f, h));
+
+    const vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1.0e-5));
+    const vec3 hitMax = (vec3(1.0) - max(mx4, e)) / min(4.0 * mn4 - vec3(4.0), vec3(-1.0e-5));
+    const vec3 lobeRGB = max(-hitMin, hitMax);
+    const float rcasLimit = mix(0.0, 0.1875, sharpness);
+    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), -rcasLimit, 0.0);
+
+    const vec3 lumaW = vec3(0.299, 0.587, 0.114);
+    const float lMin = dot(mn4, lumaW);
+    const float lMax = dot(mx4, lumaW);
+    lobe *= smoothstep(0.004, 0.025, lMax - lMin);
+
+    vec3 outRgb = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    const vec3 beforeClamp = outRgb;
+    outRgb = clamp(outRgb + postOutputDither(uvec2(p)), vec3(0.0), vec3(1.0));
+    if((display.flags & 1) != 0)
+        colorProbeSample(imageLoad(rrSceneImage, p).rgb, beforeClamp, outRgb, p);
+    imageStore(rrPostWriteImage, p, vec4(outRgb, center.a));
+}

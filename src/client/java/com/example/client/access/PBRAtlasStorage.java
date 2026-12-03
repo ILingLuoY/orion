@@ -11,6 +11,14 @@ public final class PBRAtlasStorage {
 
     public static NativeImage globalVptAlbedoAtlas = null;
 
+    // Clear glass (Blocks.GLASS / GLASS_PANE, marker=2) reuses the non-cutout white_stained_glass
+    // atlas UV rect so alpha-0 cutout noise is eliminated while keeping marker=2 colorless transmission.
+    public static volatile float clearGlassCleanU0 = 0.0f;
+    public static volatile float clearGlassCleanV0 = 0.0f;
+    public static volatile float clearGlassCleanU1 = 0.0f;
+    public static volatile float clearGlassCleanV1 = 0.0f;
+    public static volatile boolean clearGlassCleanUvValid = false;
+
     private static volatile long ommRegionGeneration;
 
     private static final int REGION_GRID = 64;

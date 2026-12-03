@@ -16,11 +16,14 @@
 #define VPT_GLASS_DIELECTRIC_REWRITE 1
 #endif
 
-#if 1 // glass_chain_common.glsl 引用 73/74/75，绑定必须声明（未被调用即无运行期开销）
-// AlphaBlendSurface 的每像素状态由**命中着色器**读写（原文在
-// geometry_resolver.slangh:2196-2199 做 load -> update -> store），
-// 三张图的通道分配见 glass_chain_common.glsl 顶部。
-// =====================================================
+#ifndef ORION_SECONDARY_RAHIT
+#define ORION_SECONDARY_RAHIT 0
+#endif
+#ifndef VOXY_LOD_ENABLE
+#define VOXY_LOD_ENABLE 1
+#endif
+
+#if !VPT_GLASS_DIELECTRIC_REWRITE
 layout(binding = 73, set = 0, rgba16f)
 uniform image2D glassAlphaBlendGbufferImage;
 
@@ -38,10 +41,18 @@ uniform image2D glassAlphaBlendLightImage;
 // 2026-10-20: 结构体单源化，见 hit_payload.glsl（六个 shader 共用同一份布局）。
 #include "hit_payload.glsl"
 // 2026-10-25：透射事件与 main 共用同一套物理薄片数学 + 同一套链契约。
-// （glass_chain_common.glsl 依赖 thinwall，纯函数无绑定，保留无成本。）
+#if !VPT_GLASS_DIELECTRIC_REWRITE
 #include "glass_dielectric_common.glsl"
+#endif
 #include "glass_thinwall_common.glsl"
+#if !VPT_GLASS_DIELECTRIC_REWRITE
 #include "glass_chain_common.glsl"
+#else
+bool glassChainIsTranslucentMaterial(float materialId)
+{
+    return materialId >= 2.0 && materialId <= 4.5;
+}
+#endif
 // RT 阶段三计数器（hits lane = 半透明 any-hit），整段由 ORION_RT_STAGE_COUNTERS 裁掉。
 #include "rt_stage_counters.glsl"
 
@@ -62,6 +73,9 @@ const uint RT_PURPOSE_GLASS_VISIBILITY = 5u;
 #ifndef GLASS_CAUSTIC_LIFT
 // 2026-11-13⑧：与 rt_test.rahit 的同名宏同值同义（阴影底 + 图案亮化）。
 #define GLASS_CAUSTIC_LIFT 0.5
+#endif
+#ifndef GI_CLEAR_GLASS_VISIBILITY_AS_AIR
+#define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 1
 #endif
 // 2026-10-25 阶段 D：主射线透射段（单条射线 + any-hit 逐面累乘）。
 const uint RT_PURPOSE_PRIMARY_TRANSMISSION = 8u;
@@ -244,42 +258,14 @@ layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
 // Existing global descriptor; Any-Hit reads it only for the exiting face of
 // a glass visibility segment.  No new descriptor or SPV stage is required.
 layout(binding = 4, set = 0) uniform sampler2D normalAtlas;
+#if VOXY_LOD_ENABLE
 layout(binding = 45, set = 0) uniform sampler2D voxyLodAtlas;
 
-// =====================================================
-// Voxy LOD silhouette (v11)
-//
-// Voxy alpha-class quads are routed here with FORCE_NO_OPAQUE,
-// so this stage decides the cutout silhouette.  Sampling the
-// atlas at the analytical density mip (instead of mip 0) makes
-// coverage fall off smoothly with distance rather than
-// sparkling texel by texel, and matches the mip the closest-hit
-// stage shades with.  Samples stay in gamma space: the glass
-// visibility path multiplies them by the vertex colour, exactly
-// like the near-field foliage path does.
-// =====================================================
-// v15: 256 -> 1024 (bridge tiles 16 -> 64 per axis, capacity 255 -> 4095).
-// VOXY_TILE_PIXELS stays 16 so texel density is unchanged; only the number of
-// addressable tiles grows.  Must track ATLAS_SIZE in the voxy bridge.
 const float VOXY_ATLAS_SIZE = 1024.0;
 const float VOXY_TILE_PIXELS = 16.0;
 
-// Disabled: see the colour-space note above.  Kept as a future interface
-// option for a linear-space pass.
-#if 0
-vec3 voxySrgbToLinear(vec3 srgb)
-{
-    vec3 high = pow((srgb + 0.055) * (1.0 / 1.055), vec3(2.4));
-    vec3 low = srgb * (1.0 / 12.92);
-    return mix(high, low, lessThanEqual(srgb, vec3(0.04045)));
-}
-#endif
-
 float voxyLodMip(vec3 pos0, vec3 pos1, vec3 geoNormal)
 {
-    // Both quad triangles expose the cell edge length: the first
-    // triangle's v0->v1 is a square side, the second's is the
-    // diagonal whose largest |component| equals the same side.
     vec3 edge = abs(pos1 - pos0);
     float cellW = max(edge.x, max(edge.y, edge.z));
     float projScale = float(gl_LaunchSizeEXT.y)
@@ -296,20 +282,12 @@ float voxyLodMip(vec3 pos0, vec3 pos1, vec3 geoNormal)
 
 vec2 voxyTileSafeUV(vec2 uv, vec2 uv0, vec2 uv1, vec2 uv2, float mip)
 {
-    // Encoded corner UVs are mip0 texel centres; recover the true
-    // tile origin, then inset by half a texel of the selected mip
-    // (ceil keeps the coarser trilinear level inside the tile).
     vec2 tileOrigin = min(uv0, min(uv1, uv2)) - vec2(0.5 / VOXY_ATLAS_SIZE);
     float inset = exp2(ceil(mip)) * (0.5 / VOXY_ATLAS_SIZE);
     vec2 tileSpan = vec2(VOXY_TILE_PIXELS / VOXY_ATLAS_SIZE);
     return clamp(uv, tileOrigin + inset, tileOrigin + tileSpan - inset);
 }
 
-// Leaves, glass and ice share the bridge's translucent bucket.  Only a fully
-// covered tile is a real glass sheet that filters light; anything with holes
-// is cutout foliage, which the closest-hit stage classifies as opaque and
-// which must therefore block visibility rays the same way.  The whole-tile
-// average (one texel at mip 4) keeps the decision constant across the quad.
 bool voxyTileIsFullyCovered(vec2 uv0, vec2 uv1, vec2 uv2)
 {
     vec2 tileOrigin = min(uv0, min(uv1, uv2)) - vec2(0.5 / VOXY_ATLAS_SIZE);
@@ -317,6 +295,7 @@ bool voxyTileIsFullyCovered(vec2 uv0, vec2 uv1, vec2 uv2)
         + vec2((VOXY_TILE_PIXELS * 0.5) / VOXY_ATLAS_SIZE);
     return textureLod(voxyLodAtlas, tileCentre, 4.0).a >= 0.985;
 }
+#endif
 
 
 // 2026-10-23：原来这里是 5 份副本之一（且返回类型漂成了 int，其余四份是
@@ -730,19 +709,19 @@ if(
     // The alpha test defines the visible cutout silhouette.  It must
     // use the same unfiltered base-atlas texel as closest-hit, otherwise
     // linear filtering turns foliage and grass into semi-transparent blur.
+#if VOXY_LOD_ENABLE
     float voxyAnyHitMarker =
         v0.pad1 * barycentrics.x +
         v1.pad1 * barycentrics.y +
         v2.pad1 * barycentrics.z;
-    bool isVoxyAnyHit = voxyAnyHitMarker < -0.5;
-
-    // pad2 >= 0 marks a quad with a texture-table tile (bridge mip +
-    // shade/256); pad2 < 0 is a fallback quad whose colour is already
-    // resolved and which therefore keeps full coverage here.
+    bool isVoxyAnyHit = (lodInstanceRole() == LOD_ROLE_VOXY_LOD);
     float voxyMipShade =
         v0.pad2 * barycentrics.x +
         v1.pad2 * barycentrics.y +
         v2.pad2 * barycentrics.z;
+#else
+    const bool isVoxyAnyHit = false;
+#endif
 
     // 2026-11-26 Batch AA: visibility rays (sun shadow / local-light / AO) clipping
     // water (materialId ~ 1.0) must NOT terminate as solid opaque blockers; otherwise
@@ -810,7 +789,26 @@ if(
     }
 #endif
 
+#if GI_CLEAR_GLASS_VISIBILITY_AS_AIR
+    if(getRayPurpose(payload.state) == RT_PURPOSE_GLASS_VISIBILITY &&
+       !isVoxyAnyHit &&
+       materialId >= 2.0 && materialId < 2.05)
+    {
+        const vec3 visVertexColorRgb =
+            vec3(v0.r, v0.g, v0.b) * barycentrics.x +
+            vec3(v1.r, v1.g, v1.b) * barycentrics.y +
+            vec3(v2.r, v2.g, v2.b) * barycentrics.z;
+        if(glassVertexFactorIsFaceShade(visVertexColorRgb))
+        {
+            payload.glassAlpha = 1.0;
+            ignoreIntersectionEXT;
+            return;
+        }
+    }
+#endif
+
     vec4 atlasSample;
+#if VOXY_LOD_ENABLE
     if(isVoxyAnyHit)
     {
         if(voxyMipShade >= 0.0)
@@ -827,23 +825,15 @@ if(
                 vec2(v1.u, v1.v),
                 vec2(v2.u, v2.v),
                 voxyMip);
-            // No sRGB decode: the glass-visibility filter below multiplies
-            // this by the vertex colour, and both live in the same gamma
-            // space as every other material in the pipeline (near terrain is
-            // texelFetch(blockAtlas) * interpColor, and rr_sdr_post applies
-            // the only pow(1/2.2)).  Decoding here alone would make distant
-            // foliage transmit light differently from nearby foliage.
             atlasSample = textureLod(voxyLodAtlas, voxyUV, voxyMip);
         }
         else
         {
-            // Fallback quads carry their resolved colour and alpha in the
-            // vertex colour; their (u, v) are atlas-mip coordinates, not
-            // Minecraft atlas UVs.
             atlasSample = vec4(1.0);
         }
     }
     else
+#endif
     {
         ivec2 atlasSize =
             textureSize(
@@ -1249,6 +1239,7 @@ if(
         // transparent) and is an emissive solid with no atlas tile, so the
         // emissive marker has to veto the filtering on its own.  Returning
         // without ignoreIntersectionEXT keeps the hit.
+#if VOXY_LOD_ENABLE
         if(isVoxyAnyHit &&
             (voxyAnyHitMarker < -1.5 ||
                 (voxyMipShade >= 0.0 &&
@@ -1259,6 +1250,7 @@ if(
         {
             return;
         }
+#endif
 
         // Keep the same roof-coverage bit as the opaque Any-Hit path.
         // Clear glass remains a rain blocker even when it transmits white.
@@ -1269,7 +1261,7 @@ if(
 // —— 与 rt_test.rahit 的同名块逐字同源（那份有完整说明）。清玻璃改走下方
 // isLightExitFace 的覆盖率焦散合成 mix(1, 薄片, a)。染色玻璃不受影响。
 // 回退：-DGI_CLEAR_GLASS_VISIBILITY_AS_AIR=1 恢复清玻璃当空气。
-#define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 0
+#define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 1
 #endif
 #if GI_CLEAR_GLASS_VISIBILITY_AS_AIR
         // =====================================================
@@ -1295,7 +1287,7 @@ if(
         // nothing, so one block adds exactly one filter.
         #ifndef ORION_GLASS_MEDIUM_STATE
         // 2026-10-25 阶段 C 总闸（默认 1）。置 0 = 逐位回到面序奇偶旧档。
-        #define ORION_GLASS_MEDIUM_STATE 1
+        #define ORION_GLASS_MEDIUM_STATE 0
         #endif
         #if ORION_GLASS_MEDIUM_STATE
         // =====================================================
@@ -1359,7 +1351,6 @@ if(
         // 2026-10-24：面序（可重置）与穿层预算（永不重置）拆成两个字段。
         payload.parallaxRayTravel =
             float(glassFaceOrdinal + 1u);
-            0.0 + 1.0;
         #endif
 
 
@@ -1512,7 +1503,7 @@ if(
                 unpackAlbedoUnorm(payload.albedoPacked).r,
                 max(unpackAlbedoUnorm(payload.albedoPacked).g, unpackAlbedoUnorm(payload.albedoPacked).b)
             ) < GI_GLASS_VISIBILITY_MIN_TRANSMITTANCE ||
-            0.0 >=
+            payload.parallaxRayTravel >=
                 float(GI_GLASS_VISIBILITY_MAX_FACES)
         )
         {

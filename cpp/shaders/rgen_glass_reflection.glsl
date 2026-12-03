@@ -8,7 +8,9 @@
 // direction and returns either the real opaque-scene radiance at its first
 // hit, or the existing miss-shader sky radiance.  Water and later transparent
 // hits deliberately contribute nothing here.
-// =====================================================
+#ifndef ORION_GLASS_REFL_CLUSTER_ESCAPE
+#define ORION_GLASS_REFL_CLUSTER_ESCAPE 1
+#endif
 
 
 vec3 traceGlassSceneReflectionOneRay(
@@ -31,10 +33,10 @@ vec3 traceGlassSceneReflectionOneRay(
 
     const float glassReflCamDist =
         length(glassSurfacePosition - cam.viewInverse[3].xyz);
-    // 2026-11-27: 确定性极速反射（UBO 掩蔽防展开）：最多 1 次有效反射命中，
-    // 若首跳擦到 coplanar 玻璃（hitDist < 0.02）或穿过 1 层玻璃，最多续追 1 步。
+    // 2026-11-29 (Batch AW): 堆叠玻璃群内部反射允许 3 步有效穿透并免费跳过共面，
+    // 耗尽时补一发 0x04u 不透明/天空逃逸射线，彻底消除玻璃簇反射变黑。
     const int maxGlassReflectSteps =
-        (cam.frameCount != 0xFFFFFFFFu) ? 2 : 0;
+        (cam.frameCount != 0xFFFFFFFFu) ? 3 : 0;
 
     vec3 currentOrigin =
         glassSurfacePosition + N * 0.002 + reflectionDirection * 0.001;
@@ -45,6 +47,12 @@ vec3 traceGlassSceneReflectionOneRay(
     bool recordedFirstGuide = false;
     bool appliedTranslucentTint = false;
     bool reachedTerminus = false;
+    int internalGlassSkips = 0;
+    rrGlassReflectionHitDistance = 65504.0;
+    rrGlassReflectionHitPos = vec3(0.0);
+    rrGlassReflectionHitFinite = false;
+    rrGlassReflectionDemodAlbedo = vec3(0.0);
+    rrGlassReflectionDemodValid = false;
 
     for(int step = 0; step < maxGlassReflectSteps; ++step)
     {
@@ -54,7 +62,8 @@ vec3 traceGlassSceneReflectionOneRay(
             RT_STATE_NO_SUN_DISK_BIT |
             RT_STATE_NO_SUN_GLOW_BIT |
             RT_STATE_GI_NO_POM_BIT |
-            RT_STATE_GI_SKIP_CLOUDS_BIT;
+            RT_STATE_GI_SKIP_CLOUDS_BIT |
+            RT_STATE_EXACT_RECEIVER_BIT;
 
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
@@ -106,6 +115,8 @@ vec3 traceGlassSceneReflectionOneRay(
         if(payload.hitDistance < 0.0)
         {
             rrGlassReflectionHitDistance = 65504.0;
+            rrGlassReflectionHitFinite = false;
+            rrGlassReflectionDemodValid = false;
             reflectedSceneRadiance +=
                 throughput * unpackAlbedoUnorm(payload.albedoPacked);
             reachedTerminus = true;
@@ -127,6 +138,8 @@ vec3 traceGlassSceneReflectionOneRay(
         if(hitMatId <= 0.5)
         {
             rrGlassReflectionHitDistance = accumulatedDistance;
+            rrGlassReflectionHitPos = hitPos;
+            rrGlassReflectionHitFinite = true;
 
 #if GI_GLASS_DOMINANT_GUIDE
             if(!recordedFirstGuide)
@@ -147,6 +160,37 @@ vec3 traceGlassSceneReflectionOneRay(
                     hitPos,
                     hitNormal,
                     hitAlbedo
+                );
+
+            const float reflHitMetallic =
+                decodeMetallicFromCode(decodeF0MetalCode(hitF0Metal));
+            const vec3 reflHitDiffuse =
+                clamp(hitAlbedo, vec3(0.0), vec3(1.0)) * (1.0 - reflHitMetallic);
+            if(max(reflectionHitEmission.r, max(reflectionHitEmission.g, reflectionHitEmission.b)) <= 1.0e-4 &&
+               max(reflHitDiffuse.r, max(reflHitDiffuse.g, reflHitDiffuse.b)) > 0.001)
+            {
+                rrGlassReflectionDemodAlbedo = reflHitDiffuse;
+                rrGlassReflectionDemodValid = true;
+            }
+
+            const vec3 reflSkyZenith =
+                samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+            vec3 reflSkyHemiDir =
+                normalize(mix(hitNormal, vec3(0.0, 1.0, 0.0), 0.45));
+            reflSkyHemiDir.y = max(reflSkyHemiDir.y, 0.03);
+            const vec3 reflSkySample =
+                samplePhysicalClearSkyForAerialPerspective(normalize(reflSkyHemiDir));
+            const vec3 reflSkyGi = max(
+                mix(reflSkyZenith, reflSkySample, 0.55),
+                reflSkyZenith * 0.50);
+            const float reflHemiLift = mix(
+                0.68,
+                1.0,
+                clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+            const vec3 reflIndirect =
+                hitAlbedo * (
+                    reflSkyGi * (0.55 * 1.8 * 0.60) * reflHemiLift +
+                    evaluateDeterministicIndirectAmbient(hitNormal, 0.60)
                 );
 
             // 2026-11-27: 玻璃反射禁用 SHaRC 短窗有噪缓存查询，统一走 100% 确定性着色，
@@ -174,7 +218,7 @@ vec3 traceGlassSceneReflectionOneRay(
                         hitAlbedo,
                         glassReflCamDist
                     ) +
-                    hitAlbedo * evaluateDeterministicIndirectAmbient(hitNormal, 1.0)
+                    reflIndirect
                 );
 
             reachedTerminus = true;
@@ -203,6 +247,9 @@ vec3 traceGlassSceneReflectionOneRay(
                 throughput * mix(waterTransBase, waterReflSky, waterF);
 
             rrGlassReflectionHitDistance = accumulatedDistance;
+            rrGlassReflectionHitPos = hitPos;
+            rrGlassReflectionHitFinite = true;
+            rrGlassReflectionDemodValid = false;
             reachedTerminus = true;
             break;
         }
@@ -210,9 +257,11 @@ vec3 traceGlassSceneReflectionOneRay(
         {
             reflectedSceneRadiance += throughput * hitEmission;
 
-            if(hitDist < 0.02)
+            if(hitDist < 0.02 && internalGlassSkips < 3)
             {
                 currentOrigin = hitPos + currentDirection * 0.002;
+                ++internalGlassSkips;
+                --step;
                 continue;
             }
 
@@ -222,11 +271,12 @@ vec3 traceGlassSceneReflectionOneRay(
                     : hitNormal;
             float faceCos =
                 clamp(-dot(currentDirection, faceNormal), 0.0, 1.0);
-            float faceF = fresnelSchlickScalar(faceCos, 0.04);
-            vec3 faceTint =
-                appliedTranslucentTint
+            float faceF = min(fresnelSchlickScalar(faceCos, 0.04), 0.08);
+            vec3 faceTint = isClearGlassHit(payload.state)
+                ? vec3(1.0)
+                : (appliedTranslucentTint
                     ? vec3(1.0)
-                    : clamp(hitAlbedo, vec3(0.0), vec3(1.0));
+                    : clamp(hitAlbedo, vec3(0.0), vec3(1.0)));
             appliedTranslucentTint = true;
 
             throughput *= (1.0 - faceF) * faceTint;
@@ -244,10 +294,138 @@ vec3 traceGlassSceneReflectionOneRay(
 
     if(!reachedTerminus)
     {
+#if ORION_GLASS_REFL_CLUSTER_ESCAPE
+        hit.hitDistance = 1.0;
+        hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
+        hit.state = makeTraceState(RT_PURPOSE_FULL) |
+            RT_STATE_NO_SUN_DISK_BIT |
+            RT_STATE_NO_SUN_GLOW_BIT |
+            RT_STATE_GI_NO_POM_BIT |
+            RT_STATE_GI_SKIP_CLOUDS_BIT |
+            RT_STATE_EXACT_RECEIVER_BIT;
+        #ifdef ORION_RT_STAGE_COUNTERS
+        rtCntRayIssued();
+        #endif
+        traceRayEXT(
+            topLevelAS,
+            secondaryTraverseFlags(),
+            0x04u,
+            0,
+            0,
+            0,
+            currentOrigin,
+            0.01,
+            currentDirection,
+            10000.0,
+            0
+        );
+        if(payload.hitDistance < 0.0)
+        {
+            rrGlassReflectionHitDistance = 65504.0;
+            rrGlassReflectionHitFinite = false;
+            rrGlassReflectionDemodValid = false;
+            reflectedSceneRadiance +=
+                throughput * unpackAlbedoUnorm(payload.albedoPacked);
+        }
+        else
+        {
+            float escDist = payload.hitDistance;
+            vec3 escPos = currentOrigin + currentDirection * escDist;
+            vec3 escNormal = normalize(payload.normal);
+            vec3 escAlbedo = unpackAlbedoUnorm(payload.albedoPacked);
+            float escMatId = getLegacyMaterialId(payload.state);
+            rrGlassReflectionHitDistance = accumulatedDistance + escDist;
+            rrGlassReflectionHitPos = escPos;
+            rrGlassReflectionHitFinite = true;
+            if(escMatId > 0.5 && escMatId < 2.5)
+            {
+                rrGlassReflectionDemodValid = false;
+                vec3 waterNormal =
+                    dot(escNormal, currentDirection) > 0.0
+                        ? -escNormal
+                        : escNormal;
+                float waterCos =
+                    clamp(-dot(currentDirection, waterNormal), 0.0, 1.0);
+                float waterF = fresnelSchlickScalar(waterCos, 0.02);
+                vec3 waterMirrorDir =
+                    normalize(reflect(currentDirection, waterNormal));
+                vec3 waterReflSky = mix(
+                    waterScatterColorAt(escPos.xz) * getSurfaceAmbientRadiance() * 0.6,
+                    samplePhysicalClearSkyForAerialPerspective(waterMirrorDir),
+                    smoothstep(-0.05, 0.25, waterMirrorDir.y)
+                );
+                vec3 waterTransBase =
+                    escAlbedo * evaluateDeterministicIndirectAmbient(waterNormal, 0.85);
+                reflectedSceneRadiance +=
+                    throughput * mix(waterTransBase, waterReflSky, waterF);
+            }
+            else
+            {
+                vec3 escEmission =
+                    payload.emission +
+                    evaluateVLIEmitterRadianceAtHit(escPos, escNormal, escAlbedo);
+                const float escHitMetallic =
+                    decodeMetallicFromCode(decodeF0MetalCode(payload.f0Metal));
+                const vec3 escHitDiffuse =
+                    clamp(escAlbedo, vec3(0.0), vec3(1.0)) * (1.0 - escHitMetallic);
+                if(max(escEmission.r, max(escEmission.g, escEmission.b)) <= 1.0e-4 &&
+                   max(escHitDiffuse.r, max(escHitDiffuse.g, escHitDiffuse.b)) > 0.001)
+                {
+                    rrGlassReflectionDemodAlbedo = escHitDiffuse;
+                    rrGlassReflectionDemodValid = true;
+                }
+                const vec3 reflSkyZenith =
+                    samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+                vec3 reflSkyHemiDir =
+                    normalize(mix(escNormal, vec3(0.0, 1.0, 0.0), 0.45));
+                reflSkyHemiDir.y = max(reflSkyHemiDir.y, 0.03);
+                const vec3 reflSkySample =
+                    samplePhysicalClearSkyForAerialPerspective(normalize(reflSkyHemiDir));
+                const vec3 reflSkyGi = max(
+                    mix(reflSkyZenith, reflSkySample, 0.55),
+                    reflSkyZenith * 0.50);
+                const float reflHemiLift = mix(
+                    0.68,
+                    1.0,
+                    clamp(escNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                const vec3 reflIndirect =
+                    escAlbedo * (
+                        reflSkyGi * (0.55 * 1.8 * 0.60) * reflHemiLift +
+                        evaluateDeterministicIndirectAmbient(escNormal, 0.60)
+                    );
+                reflectedSceneRadiance +=
+                    throughput * (
+                        escEmission +
+                        evaluateDirectSunLightingDiffuseInMedium(
+                            escPos,
+                            escNormal,
+                            escAlbedo,
+                            payload.f0Metal,
+                            payload.pomSelfShadow,
+                            sunDirection,
+                            false
+                        ) +
+                        evaluateVPTExactFaceDirectLighting(
+                            escPos,
+                            escNormal,
+                            escAlbedo
+                        ) +
+                        evaluateDynamicLightDeterministicDirect(
+                            escPos,
+                            escNormal,
+                            escAlbedo,
+                            glassReflCamDist
+                        ) +
+                        reflIndirect
+                    );
+            }
+        }
+#else
         rrGlassReflectionHitDistance =
             accumulatedDistance > 0.0 ? accumulatedDistance : 65504.0;
         reflectedSceneRadiance +=
             throughput * evaluateDeterministicIndirectAmbient(-currentDirection, 1.0);
+#endif
     }
 
     return reflectedSceneRadiance;

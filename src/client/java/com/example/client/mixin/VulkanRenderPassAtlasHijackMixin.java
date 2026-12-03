@@ -6,6 +6,7 @@ import com.example.client.access.PBRAtlasStorage;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
+import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import org.spongepowered.asm.mixin.Mixin;
@@ -34,7 +35,12 @@ public class VulkanRenderPassAtlasHijackMixin {
                     System.out.println("[ATLAS HIJACK] Target Locked! VkImageView: 0x" + Long.toHexString(imageViewHandle));
                     System.out.println("[ATLAS] BEFORE updateAtlas");
 
-                    NativeVulkan.updateAtlas(imageViewHandle, samplerHandle);
+                    final var atlasFormat = ((VulkanGpuTextureView) textureView).texture().getFormat();
+                    final int colorVkFormat = VulkanConst.toVk(atlasFormat);
+                    System.out.println("[COLOR ATLAS] format=" + atlasFormat
+                            + " vkFormat=" + colorVkFormat + " view=0x"
+                            + Long.toHexString(imageViewHandle));
+                    NativeVulkan.updateAtlas(imageViewHandle, samplerHandle, colorVkFormat);
 
                     System.out.println("[ATLAS] AFTER updateAtlas");
                     lastImageView = imageViewHandle;

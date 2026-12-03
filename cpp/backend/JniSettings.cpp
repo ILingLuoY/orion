@@ -5,6 +5,32 @@
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_vulkan_NativeVulkan_setPostContrastCurve(
+    JNIEnv*, jclass, jint mode)
+{
+    if(mode < 0 || mode > 1) return JNI_FALSE;
+    const int previous = g_postContrastCurve.exchange(static_cast<int>(mode));
+    if(previous != mode)
+        RTLog("[POST CONTRAST] curve=" + std::to_string(mode) +
+              (mode == 1 ? " bounded_endpoints" : " legacy_affine"));
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_vulkan_NativeVulkan_setColorDiagnosticModeNative(
+    JNIEnv*, jclass, jint mode)
+{
+    if(mode < 0 || mode > 2) return JNI_FALSE;
+    const int previous = g_colorDiagnosticMode.exchange(static_cast<int>(mode));
+    if(previous != mode)
+    {
+        RTLog("[COLOR DIAG] mode=" + std::to_string(mode) +
+            " sessionOnly=1 persistedSettingsUntouched=1");
+    }
+    return JNI_TRUE;
+}
+
 
 extern "C"
 // 2026-11-22 统一风场（CameraUBO.windParams，消费方 wind_common.glsl）：
@@ -616,62 +642,72 @@ JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getLocalLightInten
 }
 
 extern "C"
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setSunVisualSettings(
     JNIEnv*,
     jclass,
     jfloat diskLuminance,
-    jfloat haloStrength,
     jfloat angularDiameterDegrees)
 {
     const float requestedDiskLuminance = static_cast<float>(diskLuminance);
-    const float requestedHaloStrength = static_cast<float>(haloStrength);
     const float requestedAngularDiameterDegrees = static_cast<float>(angularDiameterDegrees);
-    if(!std::isfinite(requestedDiskLuminance) || !std::isfinite(requestedHaloStrength) ||
-       !std::isfinite(requestedAngularDiameterDegrees) ||
+    if(!std::isfinite(requestedDiskLuminance) || !std::isfinite(requestedAngularDiameterDegrees) ||
        requestedDiskLuminance < 0.0f || requestedDiskLuminance > 8.0f ||
-       requestedHaloStrength < 0.0f || requestedHaloStrength > 1.0f ||
        requestedAngularDiameterDegrees < 0.10f || requestedAngularDiameterDegrees > 2.00f)
     {
         return JNI_FALSE;
     }
     g_sunDiskLuminance.store(requestedDiskLuminance);
-    g_sunHaloStrength.store(requestedHaloStrength);
     g_sunAngularDiameterDegrees.store(requestedAngularDiameterDegrees);
     return JNI_TRUE;
 }
 
 extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setAtmosphereSettings(
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPhysicalAtmosphereSettings(
     JNIEnv*,
     jclass,
-    jfloat starIntensity,
-    jfloat sunTintStrength,
-    jboolean physicalSkyEnabled,
-    jfloat scatterIntensity,
-    jfloat ozoneStrength)
+    jfloat rayleighScale,
+    jfloat mieDensityScale,
+    jfloat mieAnisotropy,
+    jfloat ozoneScale,
+    jfloat multiScatterScale,
+    jfloat aerialPerspectiveScale,
+    jfloat nightAirglowScale,
+    jfloat rainSkyDimScale,
+    jfloat starIntensity)
 {
-    const float requestedStarIntensity = static_cast<float>(starIntensity);
-    const float requestedSunTintStrength = static_cast<float>(sunTintStrength);
-    const float requestedScatterIntensity = static_cast<float>(scatterIntensity);
-    const float requestedOzoneStrength = static_cast<float>(ozoneStrength);
-    if(!std::isfinite(requestedStarIntensity) || !std::isfinite(requestedSunTintStrength) ||
-       !std::isfinite(requestedScatterIntensity) || !std::isfinite(requestedOzoneStrength) ||
-       requestedStarIntensity < 0.0f || requestedStarIntensity > 2.0f ||
-       requestedSunTintStrength < 0.0f || requestedSunTintStrength > 1.0f ||
-       // 2026-11-07：上限 2→8。scatterIntensity 落在 skyParams1.z，被
-       // sky_atmosphere.comp:289 当**乘数**（radiance * z，之后再 clamp 0..8），
-       // record 与界面滑条都是 0..8，只有这里卡在 2 ⇒ 超过 2 时整条大气设置
-       // 静默不落地。
-       requestedScatterIntensity < 0.0f || requestedScatterIntensity > 8.0f ||
-       requestedOzoneStrength < 0.0f || requestedOzoneStrength > 2.0f)
+    const float r = static_cast<float>(rayleighScale);
+    const float m = static_cast<float>(mieDensityScale);
+    const float g = static_cast<float>(mieAnisotropy);
+    const float o = static_cast<float>(ozoneScale);
+    const float ms = static_cast<float>(multiScatterScale);
+    const float ap = static_cast<float>(aerialPerspectiveScale);
+    const float ag = static_cast<float>(nightAirglowScale);
+    const float rd = static_cast<float>(rainSkyDimScale);
+    const float st = static_cast<float>(starIntensity);
+    if(!std::isfinite(r) || !std::isfinite(m) || !std::isfinite(g) || !std::isfinite(o) ||
+       !std::isfinite(ms) || !std::isfinite(ap) || !std::isfinite(ag) || !std::isfinite(rd) || !std::isfinite(st) ||
+       r < 0.2f || r > 3.0f ||
+       m < 0.05f || m > 5.0f ||
+       g < 0.40f || g > 0.92f ||
+       o < 0.0f || o > 3.0f ||
+       ms < 0.0f || ms > 2.0f ||
+       ap < 0.0f || ap > 3.0f ||
+       ag < 0.0f || ag > 3.0f ||
+       rd < 0.0f || rd > 2.0f ||
+       st < 0.0f || st > 2.0f)
     {
         return JNI_FALSE;
     }
-    g_starIntensity.store(requestedStarIntensity);
-    g_sunTintStrength.store(requestedSunTintStrength);
-    g_skyScatterEnabled.store(physicalSkyEnabled == JNI_TRUE);
-    g_skyScatterIntensity.store(requestedScatterIntensity);
-    g_ozoneStrength.store(requestedOzoneStrength);
+    g_atmoRayleighScale.store(r);
+    g_atmoMieDensityScale.store(m);
+    g_atmoMieAnisotropy.store(g);
+    g_atmoOzoneScale.store(o);
+    g_atmoMultiScatterScale.store(ms);
+    g_atmoAerialPerspectiveScale.store(ap);
+    g_atmoNightAirglowScale.store(ag);
+    g_skyRainDim.store(rd);
+    g_starIntensity.store(st);
     return JNI_TRUE;
 }
 
@@ -688,58 +724,6 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPowderStrengt
     }
     g_cloudPowderStrength.store(requested);
     g_volumetricCloudHistoryNeedsClear.store(true);
-    return JNI_TRUE;
-}
-
-// 2026-11-01 天空散射模型切换（设置界面「大气散射模型」+「Hillaire 亮度标定」）。
-// model: 0 = Bruneton 预计算 LUT，1 = Hillaire 结构（逐像素 march）
-// scale: Hillaire 分支的辐亮度标定倍率 0.05..8（1 = 出厂）
-// 生效时机：下一帧起（UBO 每帧重写）；天空 LUT 每帧重算 ⇒ 不需要重建管线。
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setSkyModelSettings(
-    JNIEnv*,
-    jclass,
-    jint model,
-    jfloat scale,
-    jfloat nightAmbient,
-    jfloat rainDim)
-{
-    const int requestedModel = static_cast<int>(model);
-    const float requestedScale = static_cast<float>(scale);
-    const float requestedNightAmbient = static_cast<float>(nightAmbient);
-    const float requestedRainDim = static_cast<float>(rainDim);
-
-    if(requestedModel < 0 || requestedModel > 1)
-    {
-        return JNI_FALSE;
-    }
-
-    if(!std::isfinite(requestedScale) || requestedScale < 0.05f || requestedScale > 8.0f)
-    {
-        return JNI_FALSE;
-    }
-
-    if(!std::isfinite(requestedNightAmbient) ||
-       requestedNightAmbient < 0.0f || requestedNightAmbient > 2.0f ||
-       !std::isfinite(requestedRainDim) ||
-       requestedRainDim < 0.0f || requestedRainDim > 2.0f)
-    {
-        return JNI_FALSE;
-    }
-
-    g_skyModel.store(requestedModel);
-    g_skyModelScale.store(requestedScale);
-    g_skyNightAmbient.store(requestedNightAmbient);
-    g_skyRainDim.store(requestedRainDim);
-
-    fprintf(
-        stderr,
-        "[SKY MODEL] java model=%d scale=%.3f night=%.2f rainDim=%.2f\n",
-        requestedModel,
-        requestedScale,
-        requestedNightAmbient,
-        requestedRainDim);
-    fflush(stderr);
     return JNI_TRUE;
 }
 
@@ -1068,6 +1052,31 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCloudTemporalMode
     jclass)
 {
     return static_cast<jint>(g_cloudTemporalMode.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudClusterBreakup(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float clamped = std::clamp(static_cast<float>(value), 0.0f, 1.5f);
+    g_cloudClusterBreakup.store(clamped);
+    g_volumetricCloudHistoryNeedsClear.store(true);
+    g_cloudMsCacheNeedsFullRebuild.store(true);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudOnlineResidual(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float clamped = std::clamp(static_cast<float>(value), 0.0f, 1.0f);
+    g_cloudOnlineResidual.store(clamped);
+    g_cloudMsCacheNeedsFullRebuild.store(true);
+    return JNI_TRUE;
 }
 
 extern "C"
@@ -2503,6 +2512,46 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_setHDRSurfaceSupport
 )
 {
     g_hdrSurfaceSupported.store(supported == JNI_TRUE);
+}
+
+// 2026-11-28 步骤0（HDR 可观测性）：位域状态供设置页实时显示，也供日志核对。
+// bit0 = 系统 HDR 查询有效；bit1 = 显示器支持 HDR；bit2 = Windows 系统 HDR 开；
+// bit3 = surface 支持 HDR10_ST2084；bit4 = mod 开关已生效（g_hdrRequested）；
+// bit5 = hdrOutputActive()（前三者同时成立，正在输出 PQ）。
+extern "C"
+JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_queryHDRStatusNative(
+    JNIEnv*,
+    jclass
+)
+{
+    jint status = 0;
+
+    if(g_winHdrQueryValid.load())
+    {
+        status |= 1 << 0;
+    }
+    if(g_winHdrSupported.load())
+    {
+        status |= 1 << 1;
+    }
+    if(g_winHdrEnabled.load())
+    {
+        status |= 1 << 2;
+    }
+    if(g_hdrSurfaceSupported.load())
+    {
+        status |= 1 << 3;
+    }
+    if(g_hdrRequested.load())
+    {
+        status |= 1 << 4;
+    }
+    if(hdrOutputActive())
+    {
+        status |= 1 << 5;
+    }
+
+    return status;
 }
 
 extern "C"

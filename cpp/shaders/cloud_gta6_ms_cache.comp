@@ -1,0 +1,125 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Orion v6 World-Space 2-Cascade Toroidal Clipmap Light Field (96 x 48 x 96).
+// Cascade 0 (y in [0..23]):  160 m/voxel (+/- 7.68 km), Cascade 1 (y in [24..47]): 640 m/voxel (+/- 30.72 km).
+// Outputs:
+//   - clipLight0Out: (t1Far [3.3..6.8 km], msSun2 [k=2], msSun3p [k>=3], d0_norm)
+//   - clipLight1Out: (msSky, msGround, 0, 0)
+// ZERO LDS, ZERO local arrays (`funcArr=0`), ZERO camera-rotation sliding.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform sampler2D cloudMapTex;
+layout(set = 0, binding = 2) uniform sampler3D baseTex;
+layout(set = 0, binding = 3) uniform sampler3D detailTex;
+layout(rgba16f, set = 0, binding = 4) uniform writeonly image3D clipLight0Out;
+layout(rgba16f, set = 0, binding = 5) uniform writeonly image3D clipLight1Out;
+
+layout(std140, set = 0, binding = 6) uniform CloudFroxelNeuralWeights
+{
+    uvec4 W0[64];
+    uvec4 b0[4];
+    uvec4 W1[128];
+    uvec4 b1[4];
+    uvec4 W2[16];
+    uvec4 b2;
+} nn;
+
+layout(set = 0, binding = 7) uniform sampler3D residualGridTex;
+
+layout(push_constant) uniform CloudClipmapPush
+{
+    uint sliceStartZ;
+    uint sliceCountZ;
+    uint cascadeMask;
+    uint pad0;
+} pc;
+
+#include "sky_model_common.glsl"
+#include "sky_sun_common.glsl"
+#include "wind_common.glsl"
+#include "cloud_gta6_core.glsl"
+#include "cloud_neural_mlp_common.glsl"
+
+void main()
+{
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    int zIdx = int(pc.sliceStartZ) + gid.z;
+    if(gid.x >= GTA6_CLIP_XZ || gid.y >= GTA6_CLIP_Y * 2 || gid.z >= int(pc.sliceCountZ) || zIdx >= GTA6_CLIP_XZ)
+    {
+        return;
+    }
+
+    int cascade = gid.y / GTA6_CLIP_Y;
+    if((pc.cascadeMask & (1u << uint(cascade))) == 0u)
+    {
+        return;
+    }
+    int yLocal = gid.y - cascade * GTA6_CLIP_Y;
+    float h01 = float(yLocal) / float(GTA6_CLIP_Y - 1);
+    float V = (cascade == 0) ? GTA6_CLIP_V0 : GTA6_CLIP_V1;
+
+    Gta6CloudParams p = gta6LoadCloudParams();
+    vec3 cameraPos = cam.viewInverse[3].xyz;
+    vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
+
+    ivec2 snapXZ = ivec2(floor(camAlt.xz / V));
+    ivec2 worldCellXZ = snapXZ + ivec2(gid.x - (GTA6_CLIP_XZ / 2), zIdx - (GTA6_CLIP_XZ / 2));
+    ivec2 texXZ = ivec2(
+        gta6PosMod(worldCellXZ.x, GTA6_CLIP_XZ),
+        gta6PosMod(worldCellXZ.y, GTA6_CLIP_XZ));
+
+    vec2 posXZ = (vec2(worldCellXZ) + 0.5) * V;
+    float rHoriz2 = dot(posXZ, posXZ);
+    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * GTA6_PLANET_RADIUS);
+    vec3 posAlt = vec3(posXZ.x, posY, posXZ.y);
+
+    vec2 mapXZ = posAlt.xz - gta6WindOffsetXZ(p.timeSec) - windDirXZ() * (h01 * 260.0);
+    float mapCov = textureLod(cloudMapTex, mapXZ / (GTA6_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).r;
+    if(mapCov <= 0.005)
+    {
+        imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(1.0, 0.02, 0.05, 0.0));
+        imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(mix(0.47, 0.61, h01), mix(0.52, 0.32, h01), 0.0, 0.0));
+        return;
+    }
+
+    vec3 lightDir0 = sunDirection();
+    float sunElev = lightDir0.y;
+    vec3 moonDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+    vec3 lDir = skyDirectIsSun(sunElev) ? lightDir0 : moonDir0;
+
+    vec4 f0, f1, f2;
+    float t1Far;
+    gta6ExtractNeuralFeatures(posAlt, h01, camAlt, lDir, p, cloudMapTex, baseTex, detailTex, f0, f1, f2, t1Far);
+
+    vec4 outN = evalFroxelMLP(f0, f1, f2, vec4(0.0));
+    if(any(isnan(outN)) || any(isinf(outN)))
+    {
+        outN = vec4(0.05, 0.05, 0.45, 0.40);
+    }
+
+    if(p.onlineResidual > 0.001)
+    {
+        float resV = (cascade == 0) ? GTA6_RES_V0 : GTA6_RES_V1;
+        vec2 resUw = fract(posXZ / (float(GTA6_RES_XZ) * resV));
+        float resVCoord = (float(cascade * GTA6_RES_Y) + 0.5 + h01 * float(GTA6_RES_Y - 1)) / float(GTA6_RES_Y * 2);
+        vec4 res = textureLod(residualGridTex, vec3(resUw.x, resVCoord, resUw.y), 0.0);
+        if(!(any(isnan(res)) || any(isinf(res))))
+        {
+            outN = vec4(
+                clamp(outN.x + res.x * p.onlineResidual, 0.0, 3.0),
+                clamp(outN.y + res.y * p.onlineResidual, 0.0, 4.0),
+                clamp(outN.z + res.z * p.onlineResidual, 0.0, 1.0),
+                clamp(outN.w + res.w * p.onlineResidual, 0.0, 1.0));
+        }
+    }
+
+    imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(t1Far, outN.x, outN.y, f0.x));
+    imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(outN.z, outN.w, 0.0, 0.0));
+}

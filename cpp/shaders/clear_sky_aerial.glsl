@@ -1,4 +1,21 @@
 
+// =============================================================================
+// 2026-11-30 Hillaire 收口开关
+//   HIL_SKY_FROM_LUT：视线方向天光改采 skyScatteringTex（与穹顶 / rmiss 同一份
+//     LUT），替掉解析式 clearSkyInscatter 的近似副本 ⇒ 反射 / 水面 / 玻璃看到的
+//     天空与眼睛看到的是**同一张图**。LUT 关闭（cam.skyParams1.y < 0.5）时自动
+//     退回解析式，所以旧档语义保留。
+//   HIL_AP_HEIGHT_INTEGRAL：大气透视改沿视线**逐段积分**（Hillaire 4.2.3 的
+//     AP 积分本体），替掉"中点取一次高度密度"。密度处处相同时逐位等价于旧式。
+//   回退：-DHIL_SKY_FROM_LUT=0 / -DHIL_AP_HEIGHT_INTEGRAL=0。
+// =============================================================================
+#ifndef HIL_SKY_FROM_LUT
+#define HIL_SKY_FROM_LUT 1
+#endif
+#ifndef HIL_AP_HEIGHT_INTEGRAL
+#define HIL_AP_HEIGHT_INTEGRAL 1
+#endif
+
 const vec3 ATM_RAYLEIGH_BETA = vec3(5.5e-6, 13.0e-6, 22.4e-6);
 const vec3 ATM_MIE_BETA = vec3(18.0e-6);
 const float ATM_RAYLEIGH_HEIGHT = 8000.0;

@@ -107,10 +107,9 @@ BASELINE_RMISS_OFF_MD5 = 'bca51df9e6af4202b13db153663055ab'
 
 # 2026-11-02：玻璃"解析半侧"的拆分是跨 TU 的 —— rgen 把确定性反射从 RR 输入里
 # 减掉，显示变换再把旁路图加回来。三个 TU 必须同一个宏值，否则那部分能量直接消失
-# （玻璃反射全黑）或重复计入。rgen 侧的定义在 rt_test.rgen；这两个 comp 靠这里传。
+# （玻璃反射全黑）或重复计入。rgen 侧的定义在 rt_test.rgen（默认 0 = 关）。
+# 2026-11-29 显示后处理重写后 rr_display_post.comp 不再含该旁路，这里不再需要传宏。
 EXTRA_FLAGS = {
-    'rr_sdr_post.comp.spv': [],
-    'rr_hdr_encode.comp.spv': [],
     # 2026-11-08：关掉 edge-aware，回到 2026-11-02 的纯 rate 掩码。
     # 打开时（11-04 21:35 起）掩码会把高对比像素抬回全速率
     # （sparse_active_mask.comp:56  bestDepth>0.15 || bestLuma>0.35），
@@ -121,8 +120,8 @@ EXTRA_FLAGS = {
     # 下方变体补录共用同一份 ⇒ 漏了会把变体重编成主变体。
     'rt_test_k1.rgen.spv': ['-DORION_K1_PRIMARY', '-DORION_K1_DEFER_GLASS'],
     'rt_test_k1_ser.rgen.spv': ['-DORION_K1_PRIMARY', '-DORION_K1_DEFER_GLASS', '-DRT_ENABLE_SER'],
-    'rt_test_k1_glass.rgen.spv': ['-DORION_K1_PRIMARY', '-DORION_K1_GLASS_ONLY'],
-    'rt_test_k1_glass_ser.rgen.spv': ['-DORION_K1_PRIMARY', '-DORION_K1_GLASS_ONLY', '-DRT_ENABLE_SER'],
+    'rt_test_k1_glass.rgen.spv': ['-DORION_K1_PRIMARY', '-DORION_K1_GLASS_ONLY', '-DCLOUD_SHADOWS=0'],
+    'rt_test_k1_glass_ser.rgen.spv': ['-DORION_K1_PRIMARY', '-DORION_K1_GLASS_ONLY', '-DCLOUD_SHADOWS=0', '-DRT_ENABLE_SER'],
     'rt_test_k2.rgen.spv': ['-DORION_K2_TRANSPORT'],
     'rt_test_k2_ser.rgen.spv': ['-DORION_K2_TRANSPORT', '-DRT_ENABLE_SER'],
     'rt_test_k1.rchit.spv': ['-DORION_K1_PRIMARY'],
@@ -139,11 +138,11 @@ EXTRA_FLAGS = {
     'rt_test_k2i.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_INDIRECT_STAGE', '-DORION_K2_INDIRECT_TRACE_ONLY',
-         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY'],
+         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DCLOUD_SHADOWS=0'],
     'rt_test_k2i_ser.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_INDIRECT_STAGE', '-DORION_K2_INDIRECT_TRACE_ONLY',
-         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DRT_ENABLE_SER'],
+         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DCLOUD_SHADOWS=0', '-DRT_ENABLE_SER'],
     'rt_test_k2i_compose.comp.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_INDIRECT_STAGE', '-DORION_K2_INDIRECT_COMPOSE_ONLY',
@@ -175,11 +174,11 @@ EXTRA_FLAGS = {
     'rt_test_k2loc_glossy.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_LOCAL_STAGE', '-DORION_K2_LOC_GLOSSY_ONLY',
-         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY'],
+         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DCLOUD_SHADOWS=0'],
     'rt_test_k2loc_glossy_ser.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_LOCAL_STAGE', '-DORION_K2_LOC_GLOSSY_ONLY',
-         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DRT_ENABLE_SER'],
+         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DCLOUD_SHADOWS=0', '-DRT_ENABLE_SER'],
     # 2026-11-22 ⑤：K2-SUN 再拆四腿变体（ORION_K2_SPLIT3=0 回退 ④ 三腿）。
     # SUNA = 水 + RTAO（写 binding 89，rgb 占位 0 / a=rtao）；SUNB = 阴影簇+
     # GGX+植被SSS（load-add 复用 binding 89，直射叠加）。切分依据：RTAO 的
@@ -191,6 +190,14 @@ EXTRA_FLAGS = {
     'rt_test_k2sunA_ser.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_SUN_STAGE_A', '-DRT_ENABLE_SER'],
+    'rt_test_k2water.rgen.spv':
+        ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
+         '-DORION_K2_DIRECT_SUN_STAGE_A', '-DORION_K2_CONSUMER_MAT_REUSE_ONLY',
+         '-DORION_K2_WATER_COMPACT'],
+    'rt_test_k2water_ser.rgen.spv':
+        ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
+         '-DORION_K2_DIRECT_SUN_STAGE_A', '-DORION_K2_CONSUMER_MAT_REUSE_ONLY',
+         '-DORION_K2_WATER_COMPACT', '-DRT_ENABLE_SER'],
     'rt_test_k2sunB.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_SUN_STAGE_B', '-DORION_K2_CONSUMER_MAT_REUSE_ONLY'],
@@ -202,6 +209,7 @@ EXTRA_FLAGS = {
 
 STAGE = {'.rgen': 'rgen', '.rchit': 'rchit', '.rahit': 'rahit', '.rmiss': 'rmiss',
          '.comp': 'comp',
+         '.vert': 'vert', '.frag': 'frag',
          # 2026-11-05 D1：材质 callable TU
          '.rcall': 'rcall'}
 
@@ -318,6 +326,7 @@ def collect_targets():
         '-DORION_K2_MATERIAL_INLINE',
         '-DORION_K2_INDIRECT_STAGE',
         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY',
+        '-DCLOUD_SHADOWS=0',
     ]
     add('rt_test.rgen', 'rt_test_sharc_update.rgen.spv', sharc_update_flags)
     add('rt_test.rgen', 'rt_test_sharc_update_ser.rgen.spv', sharc_update_flags + ['-DRT_ENABLE_SER'])
@@ -332,7 +341,14 @@ def collect_targets():
     add('vpt_k1_glass_compact.comp', 'vpt_k1_glass_compact.comp.spv', [])
     add('vpt_sharc_compact.comp', 'vpt_sharc_compact.comp.spv', [])
     add('vpt_k2_mega_compact.comp', 'vpt_k2_mega_compact.comp.spv', [])
+    add('rt_k2_mat_resolve.comp', 'rt_k2_mat_resolve.comp.spv', [])
     add('aces2_bake_lut.comp', 'aces2_bake_lut.comp.spv', [])
+    # 2026-11-30 Hillaire LUT 体系（透过率 256x64 + 多次散射 32x32），替代 Bruneton 输入。
+    add('sky_hil_transmittance.comp', 'sky_hil_transmittance.comp.spv', [])
+    add('sky_hil_multiscatter.comp', 'sky_hil_multiscatter.comp.spv', [])
+    add('orion_lod.vert', 'orion_lod.vert.spv', [])
+    add('orion_lod.frag', 'orion_lod.frag.spv', [])
+    # rr_display_post.comp 由第 1) 节按源文件自动发现（SDR + HDR10 共用，RCAS 融合）。
 
     # 4) 半分辨率 GI 变体：同一份源码 + -DGI_HALFRES=1。
     add('rt_test.rgen', 'rt_test_gi_half.rgen.spv', ['-DGI_HALFRES=1'])
@@ -366,13 +382,20 @@ def collect_targets():
                      'rt_test_k2loc_glossy_ser.rgen.spv',
                      'rt_test_k2sunA.rgen.spv',
                      'rt_test_k2sunA_ser.rgen.spv',
+                     'rt_test_k2water.rgen.spv',
+                     'rt_test_k2water_ser.rgen.spv',
                      'rt_test_k2sunB.rgen.spv',
                      'rt_test_k2sunB_ser.rgen.spv'):
         add('rt_test.rgen', spv_name, EXTRA_FLAGS[spv_name])
 
-    # 8) K1 主命中组精简 rchit + 极简主光线专用 rchit（~8 KB）。
+    # 8) K1 主命中组精简 rchit + 极简主光线专用 rchit（~8 KB）+ 批次 AK 极简可见性/次级 GI 着色器。
     add('rt_test.rchit', 'rt_test_k1.rchit.spv', ['-DORION_K1_PRIMARY'])
     add('rt_test_k1_primary.rchit', 'rt_test_k1_primary.rchit.spv', [])
+    add('rt_vis_dummy.rchit', 'rt_vis_dummy.rchit.spv', [])
+    add('rt_vis_only.rmiss', 'rt_vis_only.rmiss.spv', [])
+    add('rt_secondary_gi.rchit', 'rt_secondary_gi.rchit.spv', [])
+    add('rt_test.rahit', 'rt_secondary.rahit.spv', ['-DORION_SECONDARY_RAHIT=1'])
+    add('rt_test_translucent.rahit', 'rt_secondary_translucent.rahit.spv', ['-DORION_SECONDARY_RAHIT=1'])
 
     # 8.5) 水面 FFT 共享内存融合计算管线（3/5 趟取代 21/41 趟）。
     add('water_fft_fused.comp', 'water_fft_fused.comp.spv', [])

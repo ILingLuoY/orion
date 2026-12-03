@@ -337,7 +337,7 @@ layout(binding = 92, set = 0, rgba16f)
 uniform image2D k2GiTraceImage;
 #endif
 
-#if defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || SHARC_UPDATE
+#if defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT) || SHARC_UPDATE
 struct CompactSlotHeader
 {
     uint width;
@@ -356,7 +356,7 @@ layout(std430, binding = 100, set = 0) readonly buffer K2iSparseCompactSSBO
     uint activeCoords[];
 } k2iSparseCompact;
 
-#if defined(ORION_K1_GLASS_ONLY)
+#if defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT)
 #define K2_COMPACT_SLOT 0u
 #elif defined(ORION_K2_DIRECT_SUN_STAGE_B)
 #define K2_COMPACT_SLOT 1u
@@ -499,6 +499,9 @@ float glassBlueNoiseSample(uvec2 pixelIdx, uint temporalIdx, uint seedIndex)
 #if RR_STABLE_GLASS_RADIANCE
 layout(binding = 54, set = 0, rgba16f)
 uniform image2D rrStableRadianceImage;
+#elif !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K2_TRANSPORT) && !GI_HALFRES && !SHARC_UPDATE
+layout(binding = 54, set = 0, rg16f)
+uniform writeonly image2D rrSpecularMotionImage;
 #endif
 
 // Glass scene-reflection hit distance, declared early because
@@ -507,6 +510,10 @@ uniform image2D rrStableRadianceImage;
 // pane's reflected content at the correct depth (opaque surfaces already do
 // this via glossySpecularHitDistance).  Initialised to the sky/infinity value.
 float rrGlassReflectionHitDistance = 65504.0;
+vec3 rrGlassReflectionHitPos = vec3(0.0);
+bool rrGlassReflectionHitFinite = false;
+vec3 rrGlassReflectionDemodAlbedo = vec3(0.0);
+bool rrGlassReflectionDemodValid = false;
 
 // 2026-11-02 半透明重写：这个玻璃像素的两瓣能量比。
 // 用途与参考实现的 nrdDemodulate()（nrd_signals.slang:38-40）相同 ——
@@ -599,6 +606,9 @@ vec3 rrGlassPaneTransmissionFilter = vec3(1.0);
 // 镜像侧换回**反射端点自己**的法线/粗糙度/反照率，两个端点各自自洽。
 #ifndef GI_GLASS_DOMINANT_GUIDE
 #define GI_GLASS_DOMINANT_GUIDE 1
+#endif
+#ifndef ORION_GLASS_CAUSTICA_COHERENT_GUIDES
+#define ORION_GLASS_CAUSTICA_COHERENT_GUIDES 1
 #endif
 
 #if GI_GLASS_DOMINANT_GUIDE
@@ -827,7 +837,7 @@ ivec2 sharcUpdateBlockOffset(const ivec2 sharcBlock, const uint blockSize)
 // 所以 update 变体里不能拿 gl_LaunchSizeEXT 做屏幕归一化。
 ivec2 rtLaunchSize()
 {
-#if SHARC_UPDATE || defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K1_GLASS_ONLY)
+#if SHARC_UPDATE || defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT)
     return imageSize(image);
 #else
     return ivec2(gl_LaunchSizeEXT.xy);
@@ -1187,12 +1197,19 @@ float perfL10TierScale()
 // 语义代价：被截断的射线按未命中处理，GI 回路退回天空项（albedo*0.6），
 // 远处间接光会变淡变平。用 A/B 权衡，别在生产档里凭感觉定值。
 // =====================================================
+#ifndef SHARC_UPDATE_FAST_CAP
+#define SHARC_UPDATE_FAST_CAP 1
+#endif
+
 float perfGiTraceMaxDistance(float baseMax)
 {
     const float limit =
         uintBitsToFloat(cam.historyPadding0);
-
-    return limit > 0.0 ? min(baseMax, limit) : baseMax;
+    float dist = limit > 0.0 ? min(baseMax, limit) : baseMax;
+#if SHARC_UPDATE && SHARC_UPDATE_FAST_CAP
+    dist = min(dist, 128.0);
+#endif
+    return dist;
 }
 
 // =====================================================
@@ -1235,9 +1252,17 @@ const uint SECONDARY_TRAVERSE_FLAGS_2STATE =
     SECONDARY_TRAVERSE_FLAGS_4STATE |
     gl_RayFlagsForceOpacityMicromap2StateEXT;
 
+#ifndef ORION_SECONDARY_OMM_2STATE
+#define ORION_SECONDARY_OMM_2STATE 1
+#endif
+
 uint secondaryTraverseFlags()
 {
+#if ORION_SECONDARY_OMM_2STATE
+    return SECONDARY_TRAVERSE_FLAGS_2STATE;
+#else
     return SECONDARY_TRAVERSE_FLAGS_4STATE;
+#endif
 }
 #endif
 
@@ -1299,6 +1324,9 @@ layout(binding = 48, set = 0) uniform sampler2D dhFarDepth;
 // 否则反射天空与直视天空对不上）。
 // =====================================================
 layout(binding = 42, set = 0) uniform sampler2D skyScatteringTex;
+layout(binding = 43, set = 0) uniform sampler2D skyTransmittanceTex;
+layout(binding = 102, set = 0) uniform sampler3D skyAerialPerspectiveTex;
+#include "sky_hillaire_lut.glsl"
 
 vec2 directionToEquirect(vec3 dir)
 {
@@ -2231,33 +2259,39 @@ vec3 evaluateVLIEmitterRadianceAtHit(
             // 两侧各退半格，取**占用**那一侧（class 1 整格，或 class 3 半砖/栅栏
             // 这类部分遮挡方块——它们同样是命中面的所有者）。见 VLI_EMITTER_SOLID_SIDE。
             ivec3 cellInside = ivec3(floor(hitPos - blockFaceNormal * 0.5));
-            ivec3 cellOutside = ivec3(floor(hitPos + blockFaceNormal * 0.5));
             uint insideSource = 0u;
-            uint outsideSource = 0u;
-            bool insideSolid = vptReadSourceVoxel(cellInside, insideSource) &&
-                vptVoxelOccupied(insideSource);
-            bool outsideSolid = vptReadSourceVoxel(cellOutside, outsideSource) &&
-                vptVoxelOccupied(outsideSource);
-            if(insideSolid)
+            if(vptReadSourceVoxel(cellInside, insideSource) &&
+               vptVoxelOccupied(insideSource))
             {
                 sourceBlock = cellInside;
                 source = insideSource;
             }
-            else if(outsideSolid)
-            {
-                // 法线符号在缝上翻了面：以**占用**为准，不信符号。
-                sourceBlock = cellOutside;
-                source = outsideSource;
-            }
             else
             {
-                uint atSource = 0u;
-                if(vptReadSourceVoxel(cellAt, atSource) &&
-                   ((atSource & 3u) == 2u) &&
-                   (((atSource >> 2u) & 15u) > 0u))
+                ivec3 cellOutside = ivec3(floor(hitPos + blockFaceNormal * 0.5));
+                uint outsideSource = 0u;
+                if(vptReadSourceVoxel(cellOutside, outsideSource) &&
+                   vptVoxelOccupied(outsideSource))
                 {
-                    sourceBlock = cellAt;
-                    source = atSource;
+                    // 法线符号在缝上翻了面：以**占用**为准，不信符号。
+                    sourceBlock = cellOutside;
+                    source = outsideSource;
+                }
+                else if(nearestFace <= VLI_EMITTER_FACE_EPS)
+                {
+                    uint atSource = 0u;
+                    if(vptReadSourceVoxel(cellAt, atSource) &&
+                       ((atSource & 3u) == 2u) &&
+                       (((atSource >> 2u) & 15u) > 0u))
+                    {
+                        sourceBlock = cellAt;
+                        source = atSource;
+                    }
+                    else
+                    {
+                        sourceBlock = cellInside;
+                        source = 0u;
+                    }
                 }
                 else
                 {
@@ -3673,10 +3707,16 @@ float vptLocalEmitterProxyTarget(
         return 0.0;
     }
 
+    const bool isWaterReceiver =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        false;
+#else
+        waterColumnReceiver;
+#endif
     vec3 lightDir = toLight / distanceToLight;
-    float clampedCos = waterColumnReceiver ? 1.0 : max(dot(N, lightDir), 0.0);
+    float clampedCos = isWaterReceiver ? 1.0 : max(dot(N, lightDir), 0.0);
 #if VPT_LOCAL_GEOMETRIC_COSINE_BOUND
-    if(!waterColumnReceiver)
+    if(!isWaterReceiver)
     {
         clampedCos = min(
             clampedCos,
@@ -3693,9 +3733,10 @@ float vptLocalEmitterProxyTarget(
     {
         return 0.0;
     }
-    float effCos = waterColumnReceiver ? 1.0 : max(clampedCos, 0.05);
+    float effCos = isWaterReceiver ? 1.0 : max(clampedCos, 0.05);
 
     float brdfProxy = albedoLuma * 0.92 * effCos;
+#if !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
     if(specProxyGain > 0.0)
     {
         vec3 halfVec = viewDir + lightDir;
@@ -3710,6 +3751,7 @@ float vptLocalEmitterProxyTarget(
             brdfProxy += specProxyGain * nh16 * effCos;
         }
     }
+#endif
 
     float scale = 3.2 * LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity() *
         localLightProfileBrightness(typeCode, emissionLevel) *
@@ -3774,6 +3816,26 @@ vec3 evaluateVPTDirectLightReservoirTail(
 // 槽位固定 4 个/像素（主命中 + 2 次弹射），超出即退回自己打射线。
 // 总闸 cam.matReuseAb.z（ORION_LOCAL_NEE_CACHE），默认 0 = 完全走旧路径。
 // ============================================================================
+#ifndef ORION_LOCAL_NEE_CACHE_COMPILED
+#define ORION_LOCAL_NEE_CACHE_COMPILED 0
+#endif
+
+uvec2 rtLogicalPixelCoord()
+{
+#if (defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT) || SHARC_UPDATE) && !defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
+    if(k2iSparseCompact.headers[K2_COMPACT_SLOT].mode != 0u)
+    {
+        const uint compactIdx = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
+        const uint packedCoord = k2iSparseCompact.activeCoords[
+            k2iSparseCompact.headers[K2_COMPACT_SLOT].baseElemOffset + compactIdx
+        ];
+        return uvec2(packedCoord & 0xFFFFu, packedCoord >> 16u);
+    }
+#endif
+    return gl_LaunchIDEXT.xy;
+}
+
+#if ORION_LOCAL_NEE_CACHE_COMPILED
 #ifndef VPT_NEE_VIS_SLOTS
 #define VPT_NEE_VIS_SLOTS 4
 #endif
@@ -3783,8 +3845,6 @@ layout(std430, binding = 95, set = 0) buffer LocalNeeVisCache
     uint records[];
 } neeVisCache;
 
-// 每 invocation 私有的 NEE 调用序号（raygen 的模块级变量本来就是 invocation 私有，
-// 每次 dispatch 从 0 开始）。用它当槽位下标，保证"第几次估值"跨腿可对齐。
 uint g_neeVisCallIndex = 0u;
 
 void neeVisCacheFold(inout uint h0, inout uint h1, uint w)
@@ -3816,21 +3876,6 @@ void neeVisCacheKey(
 
     keyLo = h0;
     keyHi = h1;
-}
-
-uvec2 rtLogicalPixelCoord()
-{
-#if (defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || SHARC_UPDATE) && !defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
-    if(k2iSparseCompact.headers[K2_COMPACT_SLOT].mode != 0u)
-    {
-        const uint compactIdx = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
-        const uint packedCoord = k2iSparseCompact.activeCoords[
-            k2iSparseCompact.headers[K2_COMPACT_SLOT].baseElemOffset + compactIdx
-        ];
-        return uvec2(packedCoord & 0xFFFFu, packedCoord >> 16u);
-    }
-#endif
-    return gl_LaunchIDEXT.xy;
 }
 
 vec3 traceVptLocalLightVisibilityCached(
@@ -3889,6 +3934,17 @@ vec3 traceVptLocalLightVisibilityCached(
 
     return transmittance;
 }
+#else
+vec3 traceVptLocalLightVisibilityCached(
+    vec3 origin,
+    vec3 target,
+    float targetVoxelEntryDistance,
+    uint cullMask)
+{
+    return traceVptLocalLightVisibility(
+        origin, target, targetVoxelEntryDistance, cullMask);
+}
+#endif
 
 #ifndef VPT_LIGHT_GRID_EXHAUSTIVE_MAX
 #define VPT_LIGHT_GRID_EXHAUSTIVE_MAX 12u
@@ -4009,12 +4065,15 @@ vec3 evaluateVPTRISDirectLightingSingle(
     // =====================================================================
     // ===== DBG_LADDER_C: 单个本地光 RIS 可达 → 纯黄 =====
     if(DBG_LADDER_C) { return vec3(1.0, 1.0, 0.0); }
+#ifndef VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR
 #if defined(ORION_K1_PRIMARY) || defined(ORION_K2_DIRECT_SUN_STAGE_A) \
     || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K2_INDIRECT_STAGE) \
+    || defined(ORION_K2_LOC_NEE_ONLY) \
     || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
 #define VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR 0
 #else
 #define VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR 1
+#endif
 #endif
     const bool temporalMode = (VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR != 0)
         && useTemporalReservoir && cam.sparseParams.x >= 0.5;
@@ -4224,7 +4283,12 @@ vec3 evaluateVPTRISDirectLightingSingle(
     // Lambert-facing hemisphere: a submerged light may arrive from above,
     // below or the side, while the proposal stays on the normal M=2 RIS
     // budget.
-    bool waterColumnReceiver = dot(hitNormal, hitNormal) <= 1.0e-8;
+    const bool waterColumnReceiver =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        false;
+#else
+        dot(hitNormal, hitNormal) <= 1.0e-8;
+#endif
     vec3 N = waterColumnReceiver
         ? vec3(0.0, 1.0, 0.0)
         : normalize(hitNormal);
@@ -4417,7 +4481,12 @@ vec3 evaluateVPTRISDirectLightingSingle(
         }
     }
 
-    const bool bounceCaller = (!temporalMode && f0.x < 0.0);
+    const bool bounceCaller =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        true;
+#else
+        (!temporalMode && f0.x < 0.0);
+#endif
     uint baseBudget = temporalMode
         ? min(vptRisProposalCount(), 6u)
         : vptRisProposalCount();
@@ -4480,10 +4549,15 @@ vec3 evaluateVPTRISDirectLightingSingle(
 
     const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
     const float albedoLuma = max(dot(max(hitAlbedo, vec3(0.0)), lumaWeights), 0.04);
-    const float specProxyGain = (f0.x >= 0.0 && !waterColumnReceiver)
-        ? (max(max(f0.r, max(f0.g, f0.b)), 0.04) *
-           (1.0 - clamp(roughness, 0.0, 1.0)) * 0.5)
-        : 0.0;
+    const float specProxyGain =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        0.0;
+#else
+        (f0.x >= 0.0 && !waterColumnReceiver)
+            ? (max(max(f0.r, max(f0.g, f0.b)), 0.04) *
+               (1.0 - clamp(roughness, 0.0, 1.0)) * 0.5)
+            : 0.0;
+#endif
     float selectedProxyTarget = 0.0;
 
     if(useLightGrid || hasDirectory)
@@ -4874,7 +4948,7 @@ vec3 evaluateVPTRISDirectLightingSingle(
     {
         return vec3(0.0);
     }
-#if VPT_LOCAL_CONSERVATIVE_VOXEL_OCCLUSION
+#if VPT_LOCAL_CONSERVATIVE_VOXEL_OCCLUSION && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
     // 见 vptVoxelPathBlocked：补齐"硬件射线从两块相接的棱缝里滑过去"这条漏光路径
     // （用户报的"方块角落的亮线"正好沿棱出现）。
     if(!perfL10DisableLocalVoxelOcclusion() &&
@@ -5108,8 +5182,12 @@ vec3 dynamicLightContribution(
     // ⇒ albedo 与镜面项被整个丢掉，灯把纯色直接糊在任何表面上（暗方块也被染满）。
     // 现在接入 dynamicLightBRDF：f0.x<0（无材质）分支逐位等价于旧的 albedo*0.92*N·L，
     // 有材质时补回漫反射 kD 与 Cook-Torrance 镜面。
+#if !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
     vec3 brdf = dynamicLightBRDF(
         N, V, lightDirection, albedo, f0, metallic, roughness);
+#else
+    vec3 brdf = max(albedo, vec3(0.0)) * (0.92 * receiverCosine);
+#endif
     return dynamicLightColor(typeCode, packedRgb) * scale * brdf;
 }
 
@@ -6522,12 +6600,18 @@ float c3Saturate(float value)
     return clamp(value, 0.0, 1.0);
 }
 
+#ifndef CLOUD_SHADOWS
+#define CLOUD_SHADOWS 1
+#endif
+
+#if CLOUD_SHADOWS
 #include "tyndall_cloud_field.glsl"
 
 float c3CloudDensity(vec3 worldPos, bool simplified)
 {
     return tyndallDensity(worldPos, simplified, 0.0);
 }
+#endif
 
 // 云影总开关（CLOUD_SHADOWS，默认 1；置 0 回纯透射桩 = 无云影）。
 // 实现原本就在（此前被注释停用）：沿受光方向穿过云壳段取 5 个 cheap 密度
@@ -6535,9 +6619,6 @@ float c3CloudDensity(vec3 worldPos, bool simplified)
 // 本体启用即全线生效。性能：仅主世界 + 光源在地平线上时走；浓影早退
 // （transmittance<0.10 即 break）；每次 ≈15 次 noise 读，只付给被直射
 // 命中的表面像素，不进 GI/反射循环。
-#ifndef CLOUD_SHADOWS
-#define CLOUD_SHADOWS 1
-#endif
 // =====================================================
 // 2026-10-02（帧率优化 B3）：云影透射的**单入口缓存**
 //
@@ -6650,40 +6731,34 @@ float moonLightFloorUi()
 
 float getClearTimeDrivenSkyLightRadianceScale()
 {
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
     float elevation = getTimeDrivenSunElevation();
-    // Keep the existing noon source-energy calibration.  Surface incidence
-    // and atmospheric traversal still use the true 35-degree-latitude angle.
-    float normalizedCycleElevation =
-        abs(elevation) / SOLAR_LATITUDE_35_COS;
-    if(elevation >= 0.0)
+    if(elevation >= -0.015)
     {
-        return normalizedCycleElevation * TIME_DRIVEN_SUN_NOON_SCALE;
+        return atmo.sunIrradianceTOA / (SKY_HIL_PI * 3.2);
     }
-    // =====================================================
-    // 2026-11-16 月光能量改为「月亮真实高度 × 照亮比例」。
-    //
-    // 旧式 abs(sunElevation)/cos35 成立的前提是"月亮恒在太阳正对面" ——
-    // 那时月亮高度恰好等于太阳下沉深度，拿 |e| 冒充月亮高度是对的。
-    // 月亮按月相沿日轨移动之后这个前提没了：月亮可能高悬天顶，也可能已经
-    // 落在地平线下（新月前后），必须用真实高度。
-    //
-    // 照亮比例 = 0.5 + 0.5·cos(2π·月相)（0 = 新月、1 = 满月），与
-    // skyModelMoonPhaseDim() 同源。满月当空时本式 = 旧的 moonLight
-    //（月亮高度≈|e|、照亮比例=1），所以出厂月相下观感与改动前一致。
-    // =====================================================
     const float TWO_PI = 6.28318530718;
     float moonLightFraction = clamp(
         getTimeDrivenMoonElevation() / SOLAR_LATITUDE_35_COS, 0.0, 1.0);
     float moonIllumination = 0.5 + 0.5 * cos(
         TWO_PI * clamp(cam.sssParams.z, 0.0, 1.0));
     float moonLight = clamp(moonLightFraction * moonIllumination, 0.0, 1.0);
-    // 2026-11-16 自查修正：地板用 mix 而不是 max。
-    //   max(l, floor) 会让月亮从地平线升到 16.6° 这一段能量恒定在地板档
-    //   （观感："月亮升高了但没变亮"，且 C1 不连续）。
-    //   mix(floor, 1, l) ⇒ 月落时给地板、升起来按高度连续上升，
-    //   满月高空 l=1 时严格 = 1.0（与改动前逐位一致）。
     float moonLightWithFloor = mix(moonLightFloorUi(), 1.0, moonLight);
-    return moonLightWithFloor * TIME_DRIVEN_MOON_NOON_SCALE;
+    float moonStrength = cam.cloudMoonParams.x >= 0.0 ? clamp(cam.cloudMoonParams.x, 0.0, 3.0) : 1.0;
+    return (atmo.moonIrradianceTOA / (SKY_HIL_PI * 3.2)) * moonLightWithFloor * moonStrength;
+}
+
+// 2026-11-30：地面太阳直射漫反射亮度倍率（UI「天空与天体 → 地面太阳直射亮度」）。
+// 复用 CameraUBO.moonParams.w 的保留车道（原写 0，无读者）：
+//   w = 1 + strength（strength 0..2）⇒ 解码后 0..2；旧 DLL 写 0 ⇒ 回落 1.0。
+// 只在 rgen_main_body.glsl 的主射线不透明地形漫反射项上乘；太阳高光、水面、
+// 玻璃、焦散、次级 GI、远景 LOD/DH 全部保持原强度。
+float sunDirectIntensityScale()
+{
+    const float encoded = cam.moonParams.w;
+    return encoded > 0.5
+        ? clamp(encoded - 1.0, 0.0, 2.0)
+        : 1.0;
 }
 
 float getTimeDrivenSkyLightRadianceScale()
@@ -6736,65 +6811,22 @@ vec3 getTimeDrivenSkyLightDirection()
 vec3 getTimeDrivenSkyLightColorRaw()
 {
     float elevation = getTimeDrivenSunElevation();
-    if(elevation < 0.0)
+    float rCam = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+    if(elevation < -0.015)
     {
-#if SKY_DAY_PHASE
-        // 拂晓/傍晚（太阳在地平线下）：夜蓝向暮色调色板连续过渡，越贴近
-        // 地平线暮色越浓，与日出/日落瞬间（e >= 0 分支）无缝衔接；深夜
-        // 保持冷月蓝。0.72 与上方 >= 0 侧的调色板混合系数一致，交接处
-        // 无色阶。能量侧本就随 |e| 归零，不改变夜晚整体亮度。
-        float twilight = smoothstep(-0.22, -0.005, elevation);
-        vec3 twilightTint = mix(TWILIGHT_DAWN_TINT, TWILIGHT_DUSK_TINT,
-            twilightEveningWeight());
-
-        // 2026-11-13（用户定案）：夜间直射光**完全不含暮色**。
-        // 日落之后的暖色全部由天空 LUT 的散射承担；直射光只剩月光。
-        // 这样与云/体积光（volumetric_clouds_v3/v5、volumetric_light，那里
-        // dayAmount 直接抹掉暮色项）逐位同口径，不再出现"地形暖、云冷"。
-        // 同时给一个"月亮越高越银白、越低越深蓝"的色阶：低仰角时视线穿过更厚
-        // 的大气（消光偏蓝移）+ 人眼在暗处的浦肯野效应。
-        // 与 sky_model_common.glsl 的 skyModelMoonColor 同一份（单一真源）。
-        // 2026-11-16：色阶参数从"太阳下沉深度"改成**月亮真实高度** ——
-        // 月亮按月相移动后两者不再互为相反数。skyModelMoonColor 的参数语义是
-        // "负的仰角"（内部取 -param），所以这里传 -moonElevation。
-        vec3 moonColor = skyModelMoonColor(-getTimeDrivenMoonElevation());
-
-        return moonColor;
-#else
-        float moonHeightFlat = clamp(-elevation, 0.0, 1.0);
-        return mix(
-            vec3(0.44, 0.56, 1.00),
-            vec3(0.74, 0.82, 1.00),
-            smoothstep(0.0, 0.55, moonHeightFlat));
-#endif
+        float moonElev = getTimeDrivenMoonElevation();
+        vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceTex, rCam, moonElev) *
+            smoothstep(-0.01, 0.04, moonElev);
+        vec3 purkinje = mix(
+            vec3(0.76, 0.84, 1.00),
+            vec3(0.92, 0.95, 1.00),
+            smoothstep(0.0, 0.55, max(moonElev, 0.0)));
+        return moonT * purkinje;
     }
 
-#if SKY_SUN_TRANSMITTANCE_COLOR
-    // 物理闭式基色（sky_sun_common.glsl 单一真源，与 A1 的 airmass 同式）。
-    // 日落变红由透射率自动给出；下方暮色调色板混合保持原样。
-    vec3 base = skySunPhysicalBaseColor(elevation);
-#else
-    float highSun = smoothstep(0.08, 0.68, elevation);
-    vec3 base = mix(
-        vec3(1.00, 0.56, 0.24),
-        vec3(1.00, 0.97, 0.90),
-        highSun
-    );
-#endif
-    float sunset = 1.0 - smoothstep(0.04, 0.22, elevation);
-    vec3 twilightTint = mix(TWILIGHT_DAWN_TINT, TWILIGHT_DUSK_TINT,
-        twilightEveningWeight());
-#if SKY_DAY_PHASE
-    // 日照金山：黎明/日落两相对直射阳光做金色高饱和（天空/云/反射四处
-    // 消费点同步接入），早晨/下午/中午平滑退场，正午标定不动。
-    vec3 lightColor = mix(base, twilightTint, sunset * 0.72);
-    // 2026-11-16 午后暖光：与 sky_model_common.glsl 的 skyModelSunColor 同式
-    // 同序（先暖光、后金山），否则地形与云会在下午出现色温接缝。
-    lightColor = skySunAfternoonWarmth(lightColor, elevation);
-    return skySunGoldenTint(lightColor, elevation);
-#else
-    return mix(base, twilightTint, sunset * 0.72);
-#endif
+    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceTex, rCam, elevation) *
+        smoothstep(-0.012, 0.015, elevation);
+    return sunT;
 }
 
 // 2026-10-05 末地月食：直射光的颜色项乘上遮挡因子 —— 太阳被地球完全挡住时整条
@@ -6821,26 +6853,8 @@ vec3 getTimeDrivenSkyLightColor()
     // 否则把亮度拉到 0 时天空极光灭了、这里的环境补光还留着（不一致）。
     float auroraNight = smoothstep(0.06, -0.20, getTimeDrivenSunElevation());
     color += AURORA_LIGHT_COLOR *
-        (AURORA_AMBIENT_STRENGTH * clamp(cam.auroraParams.x, 0.0, 1.0) *
+        (0.35 * AURORA_AMBIENT_STRENGTH * clamp(cam.auroraParams.x, 0.0, 1.0) *
          clamp(cam.auroraParams.y, 0.0, 3.0) * auroraNight);
-
-    // =====================================================
-    // 2026-11-13 月相调光（氛围）
-    //
-    // 月亮被照亮的比例 = (1 + cos(2π·相位)) / 2 ⇒ 满月 1、弦月 0.5、新月 0。
-    // 乘在**天空光颜色**上等价于按比例压暗月光直射：新月夜不再是"满月亮度
-    // 但没有月亮"。留一个下限 MOON_PHASE_LIGHT_FLOOR，避免新月夜彻底漆黑
-    // （真实夜里还有星光与气辉，观感上也需要一个底）。
-    // 回退：-DMOON_PHASE_LIGHT_FLOOR=1.0 即关闭。
-    // =====================================================
-#ifndef MOON_PHASE_LIGHT_FLOOR
-#define MOON_PHASE_LIGHT_FLOOR 0.35
-#endif
-
-    if(getTimeDrivenSunElevation() < 0.0)
-    {
-        color *= skyModelMoonPhaseDim(cam.sssParams.z, MOON_PHASE_LIGHT_FLOOR);
-    }
 
     return color;
 }
@@ -6934,8 +6948,25 @@ vec3 getSurfaceAmbientRadiance()
 
 vec3 samplePhysicalClearSkyForAerialPerspective(vec3 rayDir)
 {
-    // Keep direct sunlight at its own weather factor.  Sky scattering uses
-    // the softer 20%-at-full-rain reference response instead.
+    vec3 dir = normalize(rayDir);
+    vec3 lutRadiance = textureLod(skyScatteringTex,
+        skyLutDirectionToUv(dir), 0.0).rgb;
+    return max(lutRadiance, vec3(0.0));
+}
+
+// =====================================================
+// 2026-11-30 大气透视的**散射源**（与上面的"反射天光"分开）
+//
+// 为什么不一并用 LUT：skyScatteringTex 里除了物理散射，还叠着**穹顶艺术层** ——
+// 暮光色带（335/375）、金星带（389）、地球本影（395）、蓝调时刻（426）、
+// 彩虹（492）、雷电闪光（439），以及 SKY_LUT_SKY_EXTRA_SCALE。这些东西是
+// "抬头看天"的调色，量级由**视线方向**决定，与视野里有没有几何无关。
+// 而 AP 的作用是把它们乘 (1-T) 铺到远处地形上 ⇒ 观感就是"天空直接盖在屏幕上、
+// 无视地形"（越远越糊、朝太阳/地平线越白）。所以 AP 只用解析式这份"纯散射"。
+// 反射/水面/玻璃仍采 LUT（它们本来就该反射"眼睛看到的那片天"）。
+// =====================================================
+vec3 sampleClearSkyHazeSource(vec3 rayDir)
+{
     return clearSkyInscatter(
         rayDir,
         getTimeDrivenSunElevation(),
@@ -7004,59 +7035,62 @@ vec3 applyClearSkyAerialPerspective(
     float cameraDistance
 )
 {
-    // A height-aware analytic segment.  It gives distant terrain its blue
-    // atmospheric lift without a marching loop or a new temporal buffer.
-    float distance = clamp(cameraDistance, 0.0, 10000.0);
+    if(abs(cam.weatherParams.z - 1.0) >= 0.25)
+    {
+        return surfaceRadiance;
+    }
+
+    float distance = clamp(cameraDistance, 0.0, 16000.0);
+    float rainStrength = getOverworldRainStrength();
+    float aerialScale = (cam.atmoParams2.w > 0.5) ? max(cam.atmoParams1.y, 0.0) : 1.0;
+
+    vec3 clearWeatherResult = surfaceRadiance;
+    if(aerialScale > 1.0e-4 && distance > 0.5)
+    {
+        vec4 clip = cam.viewProj * vec4(cameraOrigin + cameraDirection * distance, 1.0);
+        vec2 ndc = (clip.w > 1.0e-5) ? (clip.xy / clip.w) : vec2(0.0);
+        vec2 uv = clamp(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5), vec2(0.001), vec2(0.999));
+        float slice = skyHilApDistKmToSlice(distance * 0.001);
+        vec4 ap = textureLod(skyAerialPerspectiveTex, vec3(uv, slice), 0.0);
+
+        float nearFade = smoothstep(0.0, 16.0, distance);
+        vec3 inscatter = max(ap.rgb, vec3(0.0)) * nearFade;
+
+        float occlusionStrength = clamp(cam.cloudAerialParams.z, 0.0, 1.0);
+        if(occlusionStrength > 0.001 && cam.sunShadowFarParams.w > 0.5)
+        {
+            inscatter *= mix(1.0,
+                1.0 - clearSkyViewOcclusion(cameraOrigin, cameraDirection, distance),
+                occlusionStrength);
+        }
+
+        float T = mix(1.0, clamp(ap.a, 0.0, 1.0), nearFade);
+        clearWeatherResult = surfaceRadiance * T + inscatter;
+    }
+
+    if(rainStrength <= 0.001)
+    {
+        return clearWeatherResult;
+    }
+
     float heightDensity = clearSkyAerialHeightDensity(
         cameraOrigin, cameraDirection, distance);
-
-    float rainStrength = getOverworldRainStrength();
-    float weatherFogDensity = 1.0 + WEATHER_RF_DENSITY *
-        3.0 * rainStrength * rainStrength;
-    float apBaseScale = AP_BASE_EXTINCTION_SCALE +
-        clamp(cam.cloudAerialParams.y, 0.0, 2.0);
-    vec3 extinction = ATM_AP_BASE_EXTINCTION *
-        apBaseScale * heightDensity * weatherFogDensity;
-    vec3 transmittance = exp(-extinction * distance);
-    vec3 inscatter = samplePhysicalClearSkyForAerialPerspective(cameraDirection);
-    // #2 视线遮挡衰减：滑杆 0 ⇒ 恒不衰减（逐位旧档）。远影图未启用时 host 会往
-    // binding 58 绑占位图（读出来是垃圾）⇒ 用 sunShadowFarParams.w 门控。
-    float occlusionStrength = clamp(cam.cloudAerialParams.z, 0.0, 1.0);
-    if(occlusionStrength > 0.001 && cam.sunShadowFarParams.w > 0.5)
-    {
-        inscatter *= mix(1.0,
-            1.0 - clearSkyViewOcclusion(cameraOrigin, cameraDirection, distance),
-            occlusionStrength);
-    }
-    vec3 clearWeatherResult = surfaceRadiance * transmittance +
-        inscatter * (vec3(1.0) - transmittance);
-
-    // Individual streak cards cannot resolve into the distance: they become
-    // sub-pixel long before the terrain horizon.  Follow the reference pack's
-    // rainy Mie extinction with a cheap analytic distance fog, evaluated once
-    // after the primary hit (no volume march and no additional ray queries).
     float rainOpticalDepth = distance * rainStrength * WEATHER_RF_DENSITY *
         heightDensity * 0.0018;
     float rainFogAmount = 1.0 - exp(-rainOpticalDepth);
-    // 2026-10-21 贴地雨雾：沿视线最低点（相机/落点取低者）再加一层指数薄雾，
-    // 让低空的雨幕在贴地视线上更浓。rainStrength=0 时不进分支 ⇒ 晴天逐位旧档。
-    if(rainStrength > 0.001)
-    {
-        float lowBandHeight = min(
-            cameraOrigin.y,
-            cameraOrigin.y + cameraDirection.y * distance);
-        float lowBand = exp(-max(lowBandHeight - 58.0, 0.0) / 24.0);
-        float lowBandOpticalDepth =
-            distance * rainStrength * lowBand * 0.0009;
-        rainFogAmount = 1.0 - (1.0 - rainFogAmount) *
-            exp(-lowBandOpticalDepth);
-    }
+    float lowBandHeight = min(
+        cameraOrigin.y,
+        cameraOrigin.y + cameraDirection.y * distance);
+    float lowBand = exp(-max(lowBandHeight - 58.0, 0.0) / 24.0);
+    float lowBandOpticalDepth =
+        distance * rainStrength * lowBand * 0.0009;
+    rainFogAmount = 1.0 - (1.0 - rainFogAmount) *
+        exp(-lowBandOpticalDepth);
+    vec3 hazeDir = normalize(vec3(cameraDirection.x, max(cameraDirection.y, 0.04), cameraDirection.z));
     vec3 rainFogColor = mix(
-        vec3(0.34, 0.40, 0.46),
-        inscatter,
-        0.45
-    );
-
+        vec3(0.14, 0.16, 0.19),
+        samplePhysicalClearSkyForAerialPerspective(hazeDir),
+        0.45);
     return mix(clearWeatherResult, rainFogColor, rainFogAmount);
 }
 
@@ -8259,8 +8293,14 @@ bool vptLocalEmitterContributionAt(
     {
         return false;
     }
+    const bool isWaterReceiver =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        false;
+#else
+        waterColumnReceiver;
+#endif
     vec3 lightDirection = toLight / distanceToLight;
-    float shadingNdotL = waterColumnReceiver
+    float shadingNdotL = isWaterReceiver
         ? 1.0
         : max(dot(N, lightDirection), 0.0);
     float clampedNdotL = shadingNdotL;
@@ -8281,13 +8321,13 @@ bool vptLocalEmitterContributionAt(
     }
 
     vec3 brdfTerm = vec3(0.0);
-    if(waterColumnReceiver)
+    if(isWaterReceiver)
     {
         brdfTerm = max(hitAlbedo, vec3(0.0)) * 0.92;
     }
     else
     {
-#if VPT_LOCAL_PBR_BRDF
+#if VPT_LOCAL_PBR_BRDF && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
         float horizonScale = (shadingNdotL > 1.0e-6)
             ? clamp(clampedNdotL / shadingNdotL, 0.0, 1.0)
             : 0.0;
@@ -8296,7 +8336,7 @@ bool vptLocalEmitterContributionAt(
             max(hitAlbedo, vec3(0.0)), f0, metallic, roughness
         ) * horizonScale;
 #else
-        brdfTerm = max(hitAlbedo, vec3(0.0)) * 0.92 * clampedNdotL;
+        brdfTerm = max(hitAlbedo, vec3(0.0)) * (0.92 * clampedNdotL);
 #endif
     }
     if(max(brdfTerm.r, max(brdfTerm.g, brdfTerm.b)) <= 0.0)
@@ -9274,7 +9314,11 @@ bool tryOpaqueSunVisibilityQuery(
 #include "rgen_trace_helpers.glsl"
 #include "rgen_rng.glsl"
 #include "rgen_glass_profile.glsl"
+#if !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_LOC_NEE_ONLY)
 #include "rgen_water_sun.glsl"
+#else
+const float PI = 3.14159265358979323846;
+#endif
 #include "rgen_pbr_eval.glsl"
 #include "rgen_sun_lighting.glsl"
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B)
@@ -9303,7 +9347,20 @@ bool tryOpaqueSunVisibilityQuery(
 #include "rgen_glossy.glsl"
 #endif
 #endif
+#if !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_LOC_NEE_ONLY) && !defined(ORION_K2_LOC_GLOSSY_ONLY) && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !SHARC_UPDATE && !defined(ORION_K2_DIRECT_SUN_STAGE_A) && !defined(ORION_K1_GLASS_ONLY)
 #include "rgen_dh_far.glsl"
+#else
+#ifndef GI_HALFRES
+#define GI_HALFRES 0
+#endif
+#ifndef SPARSE_USE_MASK
+#define SPARSE_USE_MASK 1
+#endif
+#ifndef SPARSE_LAYERED_PATTERN
+#define SPARSE_LAYERED_PATTERN 0
+#endif
+const uint kVptSparseTileSize = 8u;
+#endif
 #include "rgen_vpt_sparse.glsl"
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_DIRECT_SUN_STAGE_A) && !defined(ORION_K2_DIRECT_LOCAL_STAGE)
 #include "rgen_gi_temporal.glsl"
@@ -9312,4 +9369,5 @@ bool tryOpaqueSunVisibilityQuery(
 #ifdef ORION_K2_TRANSPORT
 #include "rgen_k2_material.glsl"
 #endif
+#include "rgen_bsdf_lobe_select.glsl"
 #include "rgen_main_body.glsl"

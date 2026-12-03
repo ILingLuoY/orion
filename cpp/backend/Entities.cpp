@@ -248,6 +248,10 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
         {
             vertex.pad1 = handEmissive ? -1.0f : 0.0f;
         }
+        else if(localPlayerProxy)
+        {
+            vertex.pad1 = 0.0f;
+        }
         else if(thirdPersonLocalPlayer)
         {
             vertex.pad1 = (vertex.pad1 > 4.5f) ? -1.0f : 0.0f;
@@ -288,7 +292,7 @@ uint32_t entityLayerBuckets()
     static const uint32_t value = []()
     {
         const char* raw = std::getenv("ORION_ENTITY_LAYER_BUCKETS");
-        long parsed = raw ? std::strtol(raw, nullptr, 10) : 1L;
+        long parsed = raw ? std::strtol(raw, nullptr, 10) : 8L;
 
         if(parsed < 1L)
         {
@@ -324,29 +328,35 @@ bool updateEntityLayerBucketed()
 
     const size_t count = g_entityFrameVertices.size();
     const size_t motionCount = g_entityFrameMotion.size();
+    const size_t triVertCount = (count / 3u) * 3u;
 
-    for(size_t i = 0u; i < count; ++i)
+    for(size_t i = 0u; i < triVertCount; i += 3u)
     {
-        const Vertex& vertex = g_entityFrameVertices[i];
-        const int slot = static_cast<int>(vertex.pad2);
+        const int slot = static_cast<int>(g_entityFrameVertices[i].pad2);
         const uint32_t bucket = slot > 0
             ? (static_cast<uint32_t>(slot) % buckets)
-            : (static_cast<uint32_t>(i) % buckets);
+            : 0u;
 
-        sVerts[bucket].push_back(vertex);
+        auto& dstVerts = sVerts[bucket];
+        auto& dstMotion = sMotion[bucket];
+        for(size_t v = 0u; v < 3u; ++v)
+        {
+            const size_t idx = i + v;
+            dstVerts.push_back(g_entityFrameVertices[idx]);
 
-        const size_t base = i * 3u;
-        if(base + 2u < motionCount)
-        {
-            sMotion[bucket].push_back(g_entityFrameMotion[base + 0u]);
-            sMotion[bucket].push_back(g_entityFrameMotion[base + 1u]);
-            sMotion[bucket].push_back(g_entityFrameMotion[base + 2u]);
-        }
-        else
-        {
-            sMotion[bucket].push_back(0.0f);
-            sMotion[bucket].push_back(0.0f);
-            sMotion[bucket].push_back(0.0f);
+            const size_t base = idx * 3u;
+            if(base + 2u < motionCount)
+            {
+                dstMotion.push_back(g_entityFrameMotion[base + 0u]);
+                dstMotion.push_back(g_entityFrameMotion[base + 1u]);
+                dstMotion.push_back(g_entityFrameMotion[base + 2u]);
+            }
+            else
+            {
+                dstMotion.push_back(0.0f);
+                dstMotion.push_back(0.0f);
+                dstMotion.push_back(0.0f);
+            }
         }
     }
 
@@ -390,6 +400,11 @@ bool updateEntityLayerBucketed()
         // motion 必须跟着桶一起发，否则 MV 会错层
         const bool motionReset =
             publishDynamicLayerMotion(key, sMotion[b], size, changed);
+        if(changed || motionReset)
+        {
+            g_dirtyDynamicClassKeys.insert(key);
+            g_dirtySectionKeys.insert(key & SPATIAL_SECTION_KEY_MASK);
+        }
         anyChanged = anyChanged || motionReset;
     }
 
@@ -705,20 +720,43 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endEntityFrame(
         g_handFrameVertices.clear();
     }
 
+    if(!useBuckets && (entityChanged || entityMotionReset))
+    {
+        g_dirtyDynamicClassKeys.insert(ENTITY_RT_LAYER_KEY);
+    }
+    if(localPlayerChanged || localPlayerMotionReset)
+    {
+        g_dirtyDynamicClassKeys.insert(LOCAL_PLAYER_RT_LAYER_KEY);
+    }
+    if(handChanged || handMotionReset)
+    {
+        g_dirtyDynamicClassKeys.insert(HAND_RT_LAYER_KEY);
+    }
+
     bool requestRebuild =
-        requestDynamicRTASRebuild(entityChanged || entityMotionReset);
-    if(handChanged || handMotionReset ||
-       (g_thirdPersonPlayerSeenThisFrame &&
-        (bucketChanged || entityChanged || entityMotionReset)))
+        requestDynamicRTASRebuild(bucketChanged || entityChanged || entityMotionReset);
+    const bool handDirtyNow = handChanged || handMotionReset;
+    const bool thirdPersonImmediate =
+        g_thirdPersonPlayerSeenThisFrame &&
+        (bucketChanged || entityChanged || entityMotionReset);
+
+    if(handDirtyNow)
+    {
+        g_dirtySectionKeys.insert(ENTITY_RT_SPATIAL_KEY);
+        markWorldGeometryDirty(false);
+        g_handRebuildRequested.store(true, std::memory_order_release);
+    }
+    if(thirdPersonImmediate)
     {
         requestRebuild = true;
-        g_handRebuildRequested.store(true, std::memory_order_release);
+        g_thirdPersonImmediateRebuild.store(true, std::memory_order_release);
     }
     if(localPlayerChanged || localPlayerMotionReset)
     {
         g_localPlayerASUpdatePending = true;
     }
 
+    bool localPlayerDueNow = false;
     if(g_localPlayerASUpdatePending)
     {
         const bool firstUpdate =
@@ -731,6 +769,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endEntityFrame(
         if(updateDue)
         {
             requestRebuild = true;
+            localPlayerDueNow = true;
             g_localPlayerASUpdatePending = false;
             g_lastLocalPlayerASUpdateFrame = g_perfL10FrameSerial;
         }
@@ -739,13 +778,17 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endEntityFrame(
     if(requestRebuild &&
        (localPlayerChanged || g_localPlayerASUpdatePending))
     {
+        localPlayerDueNow = true;
         g_localPlayerASUpdatePending = false;
         g_lastLocalPlayerASUpdateFrame = g_perfL10FrameSerial;
     }
 
     if(requestRebuild)
     {
-        g_dirtySectionKeys.insert(ENTITY_RT_SPATIAL_KEY);
+        if(!useBuckets || localPlayerDueNow)
+        {
+            g_dirtySectionKeys.insert(ENTITY_RT_SPATIAL_KEY);
+        }
         markWorldGeometryDirty(false);
         g_entityRebuildRequested.store(true, std::memory_order_release);
     }

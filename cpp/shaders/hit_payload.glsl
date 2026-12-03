@@ -56,30 +56,42 @@ vec3 unpackNormalOctahedral(uint p)
 // 已知残留：dim 天空（夜间 ~0.02）仍是 8 bit 绝对量化，色带风险与修复前相同；
 // 要根治需要独立 HDR 通道，等 payload 预算再议。
 // =============================================================================
-const float SKY_ALBEDO_PACK_RANGE_MAX = 2.5;
-
+// 2026-12-01 RGBE shared-exponent packing for sky/miss radiance (zero struct change).
+//   alpha == 0     => material albedo [0,1] (exact bit-for-bit unpack)
+//   alpha == 1..255 => HDR sky radiance in [1.6e-5, ~65536], eliminating 2.5 clip and 8-bit banding.
 uint packAlbedoUnorm(vec3 a)
 {
-    // alpha = 0 ⇒ unpackAlbedoUnorm 的缩放为 1（材质色路径，行为不变）。
     return packUnorm4x8(vec4(clamp(a, vec3(0.0), vec3(1.0)), 0.0));
 }
 
-// 天空辐射专用打包：按峰值归一化到 [0,1]，峰值写进 alpha。
 uint packSkyRadianceUnorm(vec3 c)
 {
-    const vec3 clamped = clamp(c, vec3(0.0), vec3(SKY_ALBEDO_PACK_RANGE_MAX));
-    const float peak = max(clamped.r, max(clamped.g, clamped.b));
-    const float scale = clamp(peak, 1.0, SKY_ALBEDO_PACK_RANGE_MAX);
-    return packUnorm4x8(vec4(
-        clamped / scale,
-        (scale - 1.0) / (SKY_ALBEDO_PACK_RANGE_MAX - 1.0)));
+    vec3 safe = max(c, vec3(0.0));
+    if(any(isnan(safe)) || any(isinf(safe)))
+    {
+        safe = vec3(0.0);
+    }
+    float peak = max(safe.r, max(safe.g, safe.b));
+    if(peak <= 1.0e-6)
+    {
+        return 0u;
+    }
+    int e = clamp(int(ceil(log2(peak) * 8.0)) + 128, 1, 255);
+    float scale = exp2(float(e - 128) * 0.125);
+    vec3 m = clamp(safe / scale, vec3(0.0), vec3(1.0));
+    uvec3 rgb = uvec3(m * 255.0 + 0.5);
+    return rgb.r | (rgb.g << 8u) | (rgb.b << 16u) | (uint(e) << 24u);
 }
 
 vec3 unpackAlbedoUnorm(uint p)
 {
-    const vec4 v = unpackUnorm4x8(p);
-    // alpha == 0（材质色）⇒ 1.0；天空 ⇒ 还原 1.0 ~ 2.5 倍范围。
-    return v.rgb * (1.0 + v.a * (SKY_ALBEDO_PACK_RANGE_MAX - 1.0));
+    uint e = p >> 24u;
+    vec3 rgb = unpackUnorm4x8(p).rgb;
+    if(e == 0u)
+    {
+        return rgb;
+    }
+    return rgb * exp2(float(int(e) - 128) * 0.125);
 }
 
 struct HitPayload {

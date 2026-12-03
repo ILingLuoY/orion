@@ -558,6 +558,7 @@ namespace
     {
         bool inFlight = false;
         uint64_t frameSerial = 0u;
+        GeomBlasDiagMeta diag{};
     };
 
     struct GeomGpuWindow
@@ -649,6 +650,32 @@ namespace
             s_geomGpuWindow.maxBlasMs = std::max(s_geomGpuWindow.maxBlasMs, blasMs);
             s_geomGpuWindow.sumTlasMs += tlasMs;
             s_geomGpuWindow.maxTlasMs = std::max(s_geomGpuWindow.maxTlasMs, tlasMs);
+
+            if(blasMs >= 1.5)
+            {
+                static uint64_t s_lastGblasSlowFrame = 0u;
+                if(s_lastGblasSlowFrame == 0u ||
+                   slot.frameSerial >= s_lastGblasSlowFrame + 120u)
+                {
+                    s_lastGblasSlowFrame = slot.frameSerial;
+                    std::ostringstream oss;
+                    oss << std::fixed << std::setprecision(2)
+                        << "[GBLAS SLOW] frame=" << slot.frameSerial
+                        << " blasMs=" << blasMs
+                        << " ommMs=" << ommMs
+                        << " tlasMs=" << tlasMs
+                        << " n=" << slot.diag.sectionCount
+                        << " builds=" << slot.diag.buildCount
+                        << " updates=" << slot.diag.updateCount
+                        << " tris=" << slot.diag.totalTris
+                        << " topKey=0x" << std::hex << slot.diag.topKey << std::dec
+                        << " topTris=" << slot.diag.topTris
+                        << " topAct=" << slot.diag.topActiveTris
+                        << " topMode=" << (slot.diag.topIsUpdate ? "UPDATE" : "BUILD")
+                        << " topRing=" << (slot.diag.topDynamicRing ? 1 : 0);
+                    RTLog(oss.str());
+                }
+            }
 
             slot.inFlight = false;
         }
@@ -767,7 +794,10 @@ void markGeomGpuTimestamp(VkCommandBuffer cmd, uint32_t slot, uint32_t pointInde
     );
 }
 
-void commitGeomGpuTimestamp(uint32_t slot, uint64_t frameSerial)
+void commitGeomGpuTimestamp(
+    uint32_t slot,
+    uint64_t frameSerial,
+    const GeomBlasDiagMeta& meta)
 {
     if(slot >= kGeomGpuRingSize)
     {
@@ -775,6 +805,7 @@ void commitGeomGpuTimestamp(uint32_t slot, uint64_t frameSerial)
     }
     s_geomGpuSlots[slot].inFlight = true;
     s_geomGpuSlots[slot].frameSerial = frameSerial;
+    s_geomGpuSlots[slot].diag = meta;
 }
 
 void pollGeomGpuTimestampWindow(

@@ -1,33 +1,20 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
+// =============================================================================
+// sky_atmosphere.comp — Physical SkyView LUT (256 x 128 equirect, horizon-dense)
+// Pure Hillaire 2020 physical scattering (Solar + Lunar + van Rhijn airglow +
+// Aurora + Weather). Zero painted twilight bands or calibration multipliers.
+// =============================================================================
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-#ifndef SKY_ATM_BRUNETON
-#define SKY_ATM_BRUNETON 1
-#endif
 #define PI 3.14159265359
-#if SKY_ATM_BRUNETON
-#include "bruneton/atmosphere.glsl"
-#include "bruneton/common.glsl"
-#include "bruneton/runtime.glsl"
-#ifndef SKY_ATM_EXPOSURE_V2
-#define SKY_ATM_EXPOSURE_V2 1
-#endif
-#if SKY_ATM_EXPOSURE_V2
-const float SKY_ATM_EXPOSURE = 0.00072;
-#else
-const float SKY_ATM_EXPOSURE = 0.00033;
-#endif
-#ifndef SKY_ATM_DEBUG
-#define SKY_ATM_DEBUG 0
-#endif
-// 2026-11-01：A 方案（Hillaire 结构）编译开关。0 = 整个模型从 SPV 里剔除。
-// include 位置有讲究：必须在下面 brunetonTransmittance 采样器声明**之后**，
-// 它要用那张 LUT 做透过率（见 sky_hillaire_common.glsl 的偏差 2）。
-#ifndef SKY_ATM_HILLAIRE
-#define SKY_ATM_HILLAIRE 1
-#endif
+
+#include "sky_hillaire_lut.glsl"
+
+#ifndef SKY_HIL_MARCH_STEPS
+#define SKY_HIL_MARCH_STEPS 32
 #endif
 
 layout(set = 0, binding = 0) uniform CameraProperties
@@ -38,154 +25,24 @@ layout(set = 0, binding = 0) uniform CameraProperties
 layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D skyScatteringOutput;
 layout(rgba16f, set = 0, binding = 2) uniform writeonly image2D skyTransmittanceOutput;
 
+layout(set = 0, binding = 3) uniform sampler2D skyHilTransmittanceLut;
+layout(set = 0, binding = 4) uniform sampler2D skyHilMultiScatterLut;
 layout(set = 0, binding = 6) uniform sampler2D starMap;
 layout(set = 0, binding = 7) uniform sampler2D endSkyAtlas;
-#if SKY_ATM_BRUNETON
-layout(set = 0, binding = 3) uniform sampler2D brunetonTransmittance;
-layout(set = 0, binding = 4) uniform sampler3D brunetonScattering;
-layout(set = 0, binding = 5) uniform sampler3D brunetonSingleMie;
-#endif
-#if SKY_ATM_BRUNETON && SKY_ATM_HILLAIRE
-// A 模型（Hillaire 结构）：复用上面三张 Bruneton LUT 中的 transmittance，
-// 其余量自己 march。详见该文件头部的偏差说明。
-#include "sky_hillaire_common.glsl"
-#endif
-
-const float EARTH_RADIUS = 6360.0;
-const float ATMOSPHERE_HEIGHT = 60.0;
-const float RAYLEIGH_SCALE_HEIGHT = 8.5;
-const float MIE_SCALE_HEIGHT = 1.2;
-const vec3 RAYLEIGH_BETA = vec3(5.8e-3, 1.355e-2, 3.31e-2);
-const vec3 MIE_BETA = vec3(4.0e-3);
-const vec3 OZONE_BETA = vec3(2.0e-3, 1.0e-3, 3.0e-4);
-const int VIEW_STEPS = 25;
-const int LIGHT_STEPS = 5;
-const float EXPOSURE = 3.0;
-
-const float HALO_SLIDER_DEFAULT = 0.18;
-const float AUREOLE_SCALE_AT_DEFAULT = 0.25;
 
 const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
 const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 
+#include "sky_sun_common.glsl"
+#include "sky_model_common.glsl"
 #include "star_map_common.glsl"
 #include "aurora_common.glsl"
-
-const float SKY_LUT_SKY_EXTRA_SCALE = 0.35;
-const float SKY_LUT_END_SKY_SCALE = 1.0;
-
-float scalarExtinction(vec3 beta)
-{
-    return (beta.x + beta.y + beta.z) / 3.0;
-}
-
-float saturate(float value)
-{
-    return clamp(value, 0.0, 1.0);
-}
-
-
-#ifndef SUN_CAP_COS_INNER
-#define SUN_CAP_COS_INNER 0.9613
-#endif
-#ifndef SUN_CAP_COS_OUTER
-#define SUN_CAP_COS_OUTER 0.7880
-#endif
-#ifndef HORIZON_WARM_TOP
-#define HORIZON_WARM_TOP 0.14
-#endif
-#ifndef TWILIGHT_HORIZON_STRENGTH
-#define TWILIGHT_HORIZON_STRENGTH 1.5
-#endif
-#ifndef TWILIGHT_CAP_STRENGTH
-#define TWILIGHT_CAP_STRENGTH 0.0
-#endif
-
-// =============================================================================
-// 2026-11-16 日出 / 日落氛围项（三组，全部烘进同一张天空 LUT）
-//
-// 为什么需要：太阳**仍在地平线以上**的那一段（-8°..+19°）目前只有物理单次
-// 散射。物理是对的，但观感偏"薄"——真实日出/日落最容易识别的三样东西，在
-// 本工程的 LUT 分辨率 + 曝光下几乎看不出来：
-//   ① 贴地平线的**金色亮带**：太阳方位最强，向上 ~10° 快速衰减；
-//   ② 反日侧的**金星带**（Belt of Venus）：地平线上方 5~12° 的粉紫带；
-//   ③ 金星带下方的**地球本影**（Earth's shadow）：反日侧一条偏暗的带子。
-// ②③ 是"朝霞 / 晚霞"和"普通蓝天"的分水岭，纯 Rayleigh+Mie 不会自己长出来
-//（它们来自多次散射 + 地球曲率遮挡，单次散射模型里没有）。
-//
-// 三个窗口都严格门控在太阳高度 -0.14..+0.34 之间 ⇒ 正午与深夜逐位不变。
-// 位置在 rain/thunder 天气处理**之前**，所以雨天会被正常压暗去饱和。
-// 调法：任一常量置 0 即整项编译掉（也可用 -D 覆盖做 A/B）。
-// =============================================================================
-#ifndef SKY_SUNSET_BAND_STRENGTH
-#define SKY_SUNSET_BAND_STRENGTH 0.42
-#endif
-#ifndef SKY_VENUS_BELT_STRENGTH
-#define SKY_VENUS_BELT_STRENGTH 0.16
-#endif
-#ifndef SKY_EARTH_SHADOW_STRENGTH
-#define SKY_EARTH_SHADOW_STRENGTH 0.18
-#endif
-
-#include "sky_sun_common.glsl"
-
-
-#include "sky_model_common.glsl"
-
 #include "end_sky_common.glsl"
-
-// 2026-09-30 P2：实现移入 sky_model_common.glsl（单一共享版本）。
-// goldenStrength=1.0
-vec3 sunColor(vec3 lightDirection)
-{
-    return skyModelSunColor(lightDirection, 1.0);
-}
-
-float rayleighPhase(float cosine)
-{
-    return 3.0 / (16.0 * PI) * (1.0 + cosine * cosine);
-}
-
-float miePhase(float cosine)
-{
-    const float g = 0.78;
-    float g2 = g * g;
-    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosine, 1.0e-4), 1.5));
-}
-
-// Returns entry/exit distances along the ray for the given sphere radius.
-// Entry is clamped to >= 0 because the camera may already be inside.
-bool intersectSphere(vec3 origin, vec3 direction, float radius, out float entry, out float exit)
-{
-    float b = dot(origin, direction);
-    float c = dot(origin, origin) - radius * radius;
-    float discriminant = b * b - c;
-    if(discriminant < 0.0)
-    {
-        return false;
-    }
-    float root = sqrt(discriminant);
-    entry = max(-b - root, 0.0);
-    exit = -b + root;
-    return exit > entry;
-}
-
-vec3 atmosphereDensities(float altitude)
-{
-    float rayleigh = exp(-max(altitude, 0.0) / RAYLEIGH_SCALE_HEIGHT);
-    float mie = exp(-max(altitude, 0.0) / MIE_SCALE_HEIGHT);
-    float ozoneCenter = 25.0;
-    float ozoneWidth = 10.0;
-    float d = (altitude - ozoneCenter) / ozoneWidth;
-    float ozone = exp(-d * d) * 0.8;
-    return vec3(rayleigh, mie, ozone);
-}
 
 vec3 directionForPixel(ivec2 pixel, ivec2 size)
 {
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     float azimuth = uv.x * 2.0 * PI;
-    // 2026-11-27：仰角走 sky_model_common.glsl 的地平线加密映射（与读端同源）。
     float elevation = skyLutElevationFromV(uv.y);
     float cosElevation = cos(elevation);
     return vec3(cos(azimuth) * cosElevation, sin(elevation),
@@ -200,501 +57,105 @@ void main()
     {
         return;
     }
-    vec3 direction = directionForPixel(pixel, size);
-    float directionElevation = direction.y;
 
-    if(abs(cam.weatherParams.z - 1.0) >= 0.25 || cam.skyParams1.y < 0.5)
+    vec3 direction = directionForPixel(pixel, size);
+
+    // Non-Overworld dimensions
+    if(abs(cam.weatherParams.z - 1.0) >= 0.25)
     {
         if(abs(cam.weatherParams.z - 3.0) < 0.25)
         {
-            vec3 skyNest = endSkyRadiance(
-                direction, float(cam.frameCount) * 0.03);
-            imageStore(skyScatteringOutput, pixel,
-                vec4(skyNest * SKY_LUT_END_SKY_SCALE, 1.0));
-            imageStore(skyTransmittanceOutput, pixel, vec4(1.0, 1.0, 1.0, 1.0));
+            vec3 skyNest = endSkyRadiance(direction, float(cam.frameCount) * 0.03);
+            imageStore(skyScatteringOutput, pixel, vec4(skyNest, 0.0));
+            imageStore(skyTransmittanceOutput, pixel, vec4(1.0));
             return;
         }
-        float gradient = pow(clamp(1.0 - directionElevation, 0.0, 1.0), 2.2);
-        vec3 legacy = mix(vec3(0.12, 0.28, 0.58), vec3(0.48, 0.62, 0.82), gradient);
-        imageStore(skyScatteringOutput, pixel, vec4(legacy, 1.0));
-        imageStore(skyTransmittanceOutput, pixel, vec4(1.0, 1.0, 1.0, 1.0));
+        imageStore(skyScatteringOutput, pixel, vec4(0.015, 0.015, 0.02, 0.0));
+        imageStore(skyTransmittanceOutput, pixel, vec4(1.0));
         return;
     }
 
-#if SKY_ATM_BRUNETON
-    vec3 sunDirB = sunDirection();
-    float sunElevationB = sunDirB.y;
-    float cameraAltitude = max(cam.playerPositionAndWater.y, 0.0) / 1000.0;
-    vec3 cameraKm = vec3(0.0, EARTH_RADIUS + cameraAltitude, 0.0);
-    float rCamKm = length(cameraKm);
-    float muB = dot(cameraKm, direction) / rCamKm;
-    float muSunB = dot(cameraKm, sunDirB) / rCamKm;
-    float nuB = dot(direction, sunDirB);
-    vec3 singleMieB;
-    vec3 combinedB = GetCombinedScattering(
-        ATMOSPHERE, brunetonScattering, brunetonSingleMie,
-        rCamKm, muB, muSunB, nuB, false, singleMieB);
-    float aureoleScaleB = clamp(cam.skyParams0.y, 0.0, 4.0)
-        / HALO_SLIDER_DEFAULT * AUREOLE_SCALE_AT_DEFAULT;
-    vec3 spectralRayleighB = combinedB * RayleighPhaseFunction(nuB);
-    vec3 spectralAureoleB = singleMieB *
-        MiePhaseFunction(ATMOSPHERE.mie_phase_function_g, nuB) * aureoleScaleB;
-    vec3 spectral = spectralRayleighB + spectralAureoleB;
-    DimensionlessSpectrum viewTransmittance =
-        GetTransmittanceToTopAtmosphereBoundary(
-            ATMOSPHERE, brunetonTransmittance, rCamKm, muB);
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+    vec3 sunDir = sunDirection();
+    vec3 moonDir = moonEclipticDirectionAt(
+        moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
 
-    // =====================================================
-    // 2026-11-01 A 模型（Hillaire 结构）运行时切换
-    //
-    // cam.skyModelParams.x > 0.5 ⇒ 走 sky_hillaire_common.glsl 的逐像素 march
-    // （单次散射含真实行星阴影 + 解析多次散射近似）；否则保持 Bruneton 的
-    // 4 阶 delta LUT。两支输出**同量纲、同契约**，所以下面的标定/天气/滑杆/
-    // 落盘链两者共用，rt_test.rmiss 一行都不用改。
-    // 两个形状不同的模型不可能逐像素相同 ⇒ A 档留了 cam.skyModelParams.y
-    // 作为辐亮度标定倍率（1 = 出厂）。
-    // =====================================================
-#if SKY_ATM_HILLAIRE
-    if(cam.skyModelParams.x > 0.5)
+    float cameraAltitudeKm = max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+    float rCamKm = SKY_HIL_BOTTOM_KM + cameraAltitudeKm;
+
+    vec3 sunSky = vec3(0.0);
+    vec3 sunMieExcess = vec3(0.0);
+    if(sunDir.y > -0.25)
     {
-        skyHillaireEvaluate(
-            cameraAltitude,
+        skyHilEvaluateLight(
+            atmo,
+            skyHilTransmittanceLut,
+            skyHilMultiScatterLut,
+            cameraAltitudeKm,
             direction,
-            sunDirB,
-            spectral,
-            spectralAureoleB);
-        spectralAureoleB *= aureoleScaleB;
-        spectral *= max(cam.skyModelParams.y, 0.0);
-        // A 模型的"视图透过率"（DEBUG 1 用的那个量）用同一支函数现算：
-        // 它在 A 分支里没有 LUT 之外的来源，直接取到大气顶的 Bruneton LUT 值
-        // —— 与 B 分支同源，保证诊断档在两模型下可比较。
-        viewTransmittance = GetTransmittanceToTopAtmosphereBoundary(
-            ATMOSPHERE, brunetonTransmittance, rCamKm, muB);
+            sunDir,
+            atmo.sunIrradianceTOA,
+            SKY_HIL_MARCH_STEPS,
+            sunSky,
+            sunMieExcess);
     }
-#endif
-#if SKY_ATM_DEBUG == 1
-    imageStore(skyScatteringOutput, pixel, vec4(viewTransmittance, 1.0));
-    imageStore(skyTransmittanceOutput, pixel, vec4(1.0));
-    return;
-#elif SKY_ATM_DEBUG == 2
+
+    vec3 moonSky = vec3(0.0);
+    vec3 moonMieExcess = vec3(0.0);
+    if(moonDir.y > -0.15)
     {
-        Number mu = clamp(direction.y, -1.0, 1.0);
-        Number mu_s = clamp(sunDirB.y, -1.0, 1.0);
-        Number nu = clamp(dot(direction, sunDirB), -1.0, 1.0);
-        vec3 singleMie;
-        vec3 combined = GetCombinedScattering(
-            ATMOSPHERE, brunetonScattering, brunetonSingleMie,
-            length(cameraKm), mu, mu_s, nu, false, singleMie);
-        imageStore(skyScatteringOutput, pixel,
-            vec4(combined * 50.0, 1.0));
-        imageStore(skyTransmittanceOutput, pixel, vec4(1.0));
-        return;
+        float moonFloor = cam.moonParams.z > 0.5 ? clamp(cam.moonParams.x, 0.0, 1.0) : 0.35;
+        float moonIllum = skyModelMoonPhaseDim(cam.sssParams.z, moonFloor);
+        float moonStrength = cam.cloudMoonParams.x >= 0.0 ? clamp(cam.cloudMoonParams.x, 0.0, 3.0) : 1.0;
+        float moonEffIrradiance = atmo.moonIrradianceTOA * moonIllum * moonStrength;
+        skyHilEvaluateLight(
+            atmo,
+            skyHilTransmittanceLut,
+            skyHilMultiScatterLut,
+            cameraAltitudeKm,
+            direction,
+            moonDir,
+            moonEffIrradiance,
+            16,
+            moonSky,
+            moonMieExcess);
+        // Subtle Purkinje shift on lunar sky scattering
+        moonSky *= vec3(0.84, 0.90, 1.02);
     }
-#elif SKY_ATM_DEBUG == 3
+
+    vec3 radiance = sunSky + moonSky;
+
+    // Physical van Rhijn night airglow (subtle horizon brightening, zero flat blue wash)
+    float airglowMask = smoothstep(0.05, -0.15, sunDir.y);
+    if(airglowMask > 0.0 && atmo.nightAirglowScale > 0.0)
     {
-        float rCam = length(cameraKm);
-        float mu = clamp(dot(cameraKm, direction) / rCam, -1.0, 1.0);
-        imageStore(skyScatteringOutput, pixel, vec4(
-            GetTransmittanceToTopAtmosphereBoundary(
-                ATMOSPHERE, brunetonTransmittance, rCam, mu), 1.0));
-        imageStore(skyTransmittanceOutput, pixel, vec4(1.0));
-        return;
-    }
-#endif
-    vec3 radiance = spectral * SKY_SPECTRAL_RADIANCE_TO_LUMINANCE *
-        SKY_ATM_EXPOSURE;
-    // 2026-11-01：两个原本写死的常量改成可调（车道见 CameraUBO.skyModelParams）。
-    // 旧档 z/w 恒写 0 ⇒ 这里把 <= 0 当 1.0，保证老配置/老 DLL 逐位不变。
-    //   z = 夜间天空底光倍率（下面 0.05 那一项）
-    //   w = 雨天/雷暴天空压暗倍率（下面 0.55 / 0.35 / 雷暴染色的整体强度）
-    const float nightSkyScale = cam.skyModelParams.z > 0.0 ? cam.skyModelParams.z : 1.0;
-    const float rainSkyScale = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
-    // =====================================================
-    // 2026-11-13 拂晓（日出前）的"天似亮非亮"
-    //
-    // 改动前：底光 smoothstep(-0.03,-0.35,sunElevation) 按高度角**线性**淡入、
-    // 各向同性、单一色。物理散射在 -6° 后已掉到 1% 量级，于是整个
-    // -2°..-18° 被一片均匀灰蓝主导 ⇒ 没有层次、没有色相演进、没有方位性。
-    //
-    // 现在按三个物理锚点重写：
-    //   ① 衰减用沉深(sunDepression)的**指数**：-3°→.32 / -6°→.10 /
-    //      -12°→.009 / -18°→.001，正好覆盖真实的 3~4 个数量级；
-    //   ② 色相按沉深分段：0~4° 暖橙 → 4~9° 玫瑰/紫 → 9~16° 深蓝 → 夜色；
-    //      **清晨侧偏紫（PREDAWN），黄昏侧偏红**（与 sky_model_common.glsl
-    //      的 TWILIGHT_* 同值，这里内联是为了本 TU 不依赖那个头）；
-    //   ③ 地平线/天顶分离 + 朝太阳方位加权 ⇒ 头顶先沉、地平线留一条带。
-    //
-    // 与直射光的配合：太阳沉到地平线以下时 skyModelSunColor 已经返回冷蓝、
-    // 直射能量归零（2026-11-13 修），所以这一时段"亮的是天、暗的是地"——
-    // 那正是"似亮非亮"的本质。
-    // 调法：SKY_TWILIGHT_STRENGTH 控整体亮度（0 = 关闭，逐位回到改动前）；
-    //       SKY_TWILIGHT_FALLOFF  控衰减速度（越小退得越快）。
-    // =====================================================
-#ifndef SKY_TWILIGHT_STRENGTH
-#define SKY_TWILIGHT_STRENGTH 0.55
-#endif
-#ifndef SKY_TWILIGHT_FALLOFF
-#define SKY_TWILIGHT_FALLOFF 0.045
-#endif
-
-    // 夜间底光：**晚一点**才接手。原来 -1.7° 就开始加，会把余晖带子提前冲平。
-    float nightAmount = smoothstep(0.05, 0.32, sunElevationB < 0.0 ? -sunElevationB : 0.0);
-    radiance += vec3(0.30, 0.42, 0.85) * 0.05 * nightAmount * nightSkyScale;
-
-    if(SKY_TWILIGHT_STRENGTH > 0.0 && sunElevationB < 0.0)
-    {
-        float sunDepression = -sunElevationB;
-
-        float twilightFalloff =
-            exp(-sunDepression / max(SKY_TWILIGHT_FALLOFF, 1.0e-3));
-
-        // 上升侧(清晨) vs 下降侧(黄昏)：与 sky_model_common.glsl 的
-        // twilightEveningWeight() 同式（cos(2π·phase) < 0 表示已过正午）。
-        float eveningWeight = smoothstep(
-            0.20, -0.20, cos(fract(cam.historyParams.w) * 6.28318530718));
-
-        // 与 sky_model_common.glsl:129-131 同值：
-        //   DAWN (1.00,0.48,0.24) / DUSK (1.00,0.45,0.08) / PREDAWN (0.62,0.50,0.86)
-        vec3 hueLow = mix(vec3(1.00, 0.48, 0.24), vec3(1.00, 0.45, 0.08), eveningWeight);
-        vec3 hueMid = mix(vec3(0.62, 0.50, 0.86), vec3(0.95, 0.42, 0.30), eveningWeight);
-        vec3 hueHigh = vec3(0.30, 0.40, 0.86);
-
-        // 0~4° / 4~9° / 9° 以上（rad）
-        vec3 twilightHue = sunDepression < 0.070
-            ? mix(hueLow, hueMid, smoothstep(0.0, 0.070, sunDepression))
-            : (sunDepression < 0.157
-                ? mix(hueMid, hueHigh, smoothstep(0.070, 0.157, sunDepression))
-                : hueHigh);
-
-        // 地平线权重：仰角 12.6° 内衰减到 1/e。
-        float horizonWeight = exp(-abs(direction.y) / 0.22);
-
-        // 方位权重：只有朝太阳方位的那一侧拿到满亮度。
-        vec3 sunAzimuth = normalize(vec3(sunDirB.x, 1.0e-4, sunDirB.z));
-        vec3 dirAzimuth = normalize(vec3(direction.x, 1.0e-4, direction.z));
-        float azimuthGain = pow(
-            max(dot(dirAzimuth, sunAzimuth) * 0.5 + 0.5, 0.0), 3.0);
-
-        radiance += twilightHue * twilightFalloff *
-            (0.12 + 0.88 * horizonWeight * azimuthGain) *
-            SKY_TWILIGHT_STRENGTH * nightSkyScale;
+        float vanRhijn = 1.0 / sqrt(max(direction.y * direction.y, 0.0) + 0.08);
+        radiance += vec3(0.00045, 0.00075, 0.00145) * vanRhijn * airglowMask * atmo.nightAirglowScale;
     }
 
-    // -----------------------------------------------------------------------
-    // 2026-11-16 日出/日落氛围项（宏与完整说明见文件顶部）
-    // -----------------------------------------------------------------------
-    if((SKY_SUNSET_BAND_STRENGTH > 0.0 || SKY_VENUS_BELT_STRENGTH > 0.0) &&
-       sunElevationB > -0.20 && sunElevationB < 0.34)
-    {
-        // =====================================================
-        // 2026-11-16：金带与金星带的窗口**拆开**。
-        //
-        // 加入"蓝调时刻"之后必须重新分时段，否则暖项会盖住它：
-        //   金带   0 ~ -4°（太阳还在地平线上或刚落下）—— 再晚就让位给蓝调
-        //   金星带 -3° 满值，一直延续到 -11.5°（反日侧的粉紫带本来就长）
-        //   蓝调   -8° 峰值（见下面的独立块）
-        // 三者叠在一起是"暖→粉→蓝"的真实落日序列。
-        // =====================================================
-        float goldWindow = smoothstep(-0.09, -0.01, sunElevationB) *
-            (1.0 - smoothstep(0.14, 0.34, sunElevationB));
-        float sunsetWindow = smoothstep(-0.20, -0.06, sunElevationB) *
-            (1.0 - smoothstep(0.14, 0.34, sunElevationB));
+    // Aurora (scaled to unified 5.04 anchor)
+    radiance += 0.35 * evaluateAurora(direction, sunDir.y);
 
-        // 方位分解。direction.y≈0 时方位向量退化成 0，用 1e-4 兜底
-        //（与上面 twilight 块同法）。
-        vec3 sunAzimuth = normalize(vec3(sunDirB.x, 1.0e-4, sunDirB.z));
-        vec3 dirAzimuth = normalize(vec3(direction.x, 1.0e-4, direction.z));
-        float sunAzDot = dot(dirAzimuth, sunAzimuth);
-
-        float aboveHorizon = max(direction.y, 0.0);
-
-        // ① 金色地平线带：2.6° 亮芯 + 9° 宽晕，朝太阳方位加权。
-        //    色相沿用 twilightPalette（黄昏橘红 / 清晨橘粉），保证与太阳已落到
-        //    地平线以下时那段暮光同色，两者在 -1° 附近衔接不跳色。
-        float bandShape = 0.55 * exp(-aboveHorizon / 0.045) +
-            0.45 * exp(-aboveHorizon / 0.16);
-        float bandAzimuth = max(sunAzDot, 0.0);
-        bandAzimuth *= bandAzimuth;
-        radiance += twilightPalette(sunElevationB) *
-            SKY_SUNSET_BAND_STRENGTH * goldWindow * bandShape * bandAzimuth;
-
-        // ② 金星带：反日方位，中心 6.6°、半宽 4.5°。清晨偏玫瑰、黄昏偏暖粉。
-        //    方位权重 2026-11-17 自查修正：原来用 max(-cos,0)^1.6，在**正侧方
-        //    （±90°）恰好归零** —— 而金带那边 pow(cos,2) 也在同一方位归零
-        //    ⇒ 落日时"太阳左右 90°"的天区既没有金带也没有金星带，出现一条
-        //    空的过渡带。真实金星带是横跨反日侧的宽弧，可以延伸到 ±90°。
-        //    改成 (0.5 - 0.5·cos)：反日点 1.0、正侧方 0.5、太阳方位 0。
-        float venusAzimuth = pow(clamp(0.5 - 0.5 * sunAzDot, 0.0, 1.0), 1.4);
-        float venusOffset = (direction.y - 0.115) / 0.078;
-        float venusHeight = exp(-venusOffset * venusOffset);
-        vec3 venusHue = mix(vec3(0.90, 0.50, 0.62), vec3(0.74, 0.46, 0.64),
-            twilightEveningWeight());
-        radiance += venusHue * SKY_VENUS_BELT_STRENGTH * sunsetWindow *
-            venusHeight * venusAzimuth;
-
-        // ③ 地球本影：金星带下方 0..3.5° 反日侧的暗带（乘性，最多 -18%）。
-        //    它把「亮带 / 暗带 / 粉带」三层拉开，是落日层次感的主要来源。
-        float shadowOffset = aboveHorizon / 0.045;
-        radiance *= 1.0 - SKY_EARTH_SHADOW_STRENGTH * sunsetWindow *
-            venusAzimuth * exp(-shadowOffset * shadowOffset);
-    }
-    // -----------------------------------------------------------------------
-    // 2026-11-16 蓝调时刻（Blue Hour）—— FH6 的"傍晚"时段后半段。
-    //
-    // 上面 twilight 块是**暖**余晖（橘红/粉，太阳 -0..-4°）。它退场之后天空
-    // 会转成一段纯度很高的**深蓝**（太阳 -4°..-12°），这才是落日序列的收尾，
-    // 也是摄影里最常等的那十分钟。此前这段只靠物理散射 + 极小的夜底光，
-    // 整片偏灰、没有色相。
-    //
-    // 峰值取 -0.14 rad（-8°）：
-    //   上沿 -0.055（-3°）归零 —— 那一刻金带还在，不该有蓝
-    //   下沿 -0.26（-15°）归零 —— 之后交给 nightAmount 的夜底光
-    // 垂直渐变：地平线偏青蓝、天顶偏靛紫（真实蓝调是上深下亮）。
-    // 回退：SKY_BLUE_HOUR_STRENGTH = 0。
-    // -----------------------------------------------------------------------
-#ifndef SKY_BLUE_HOUR_STRENGTH
-#define SKY_BLUE_HOUR_STRENGTH 0.18
-#endif
-    if(SKY_BLUE_HOUR_STRENGTH > 0.0 && sunElevationB < -0.04)
-    {
-        float blueWindow = smoothstep(-0.26, -0.14, sunElevationB) *
-            (1.0 - smoothstep(-0.14, -0.055, sunElevationB));
-
-        if(blueWindow > 0.0)
-        {
-            float blueHorizonWeight = exp(-max(direction.y, 0.0) / 0.32);
-            vec3 blueHue = mix(vec3(0.20, 0.40, 0.78), vec3(0.13, 0.20, 0.52),
-                smoothstep(0.0, 0.55, direction.y));
-            // 雨/雷暴由后面的同一条天气链压暗去饱和，这里不用单独门控。
-            radiance += blueHue * SKY_BLUE_HOUR_STRENGTH * blueWindow *
-                (0.35 + 0.65 * blueHorizonWeight);
-        }
-    }
-
-    radiance += SKY_LUT_SKY_EXTRA_SCALE * (
-        evaluateAurora(direction, sunElevationB));
+    // Weather overcast attenuation & lightning flash
+    float rainSkyScale = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
     float rainSky = clamp(cam.weatherParams.x * rainSkyScale, 0.0, 1.0);
     float thunderSky = clamp(cam.weatherParams.y, 0.0, 1.0);
     float rainLuma = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
     radiance = mix(radiance, vec3(rainLuma), rainSky * 0.55) *
         mix(1.0, 0.35, rainSky) *
         mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunderSky);
-    radiance += lightningFlashEnvelope() * vec3(1.6, 1.75, 2.0);
-    // =====================================================
-    // 2026-11-13 彩虹（主虹 + 霓）
-    //
-    // 以**反日点**（-sunDirB）为圆心按夹角取环：主虹 42°、霓 51°。
-    // 色散用每通道错开中心角模拟（主虹红在外、霓红在内）。
-    // 出现条件：
-    //   · 有雨（rainSky）——没有雨滴就没有折射；
-    //   · 太阳在地平线上且不太高（> 42° 时反日点落到地平线下，主虹不可见）；
-    //   · 只在地平线以上（direction.y > 0）。
-    // 强度用 SKY_RAINBOW_STRENGTH 调；它是**加性**项，随雨量线性淡入/淡出。
-    // 回退：设 0.0 即整段失效（编译期常量）。
-    // =====================================================
-#ifndef SKY_RAINBOW_STRENGTH
-// 2026-11-13 重标定：不再是"乘天空 luma"的倍率，而是**辐亮度本身**的系数
-// （旧的有效峰值 ≈ 0.60 × skyLuma ≈ 0.18，这里取 0.15 与之相当）。
-#define SKY_RAINBOW_STRENGTH 0.15
-#endif
-    if(SKY_RAINBOW_STRENGTH > 0.0 &&
-       rainSky > 1.0e-3 &&
-       direction.y > 0.0 &&
-       sunElevationB > 0.0)
-    {
-        float antiSunAngle =
-            acos(clamp(dot(direction, -sunDirB), -1.0, 1.0));
+    radiance += lightningFlashEnvelope() * vec3(0.55, 0.60, 0.70);
 
-        // 主虹：42° 附近（红 42.4 / 绿 41.4 / 蓝 40.5 度）
-        vec3 primaryCenter = vec3(0.740, 0.723, 0.707);
-        // 霓：51° 附近，色序相反（红 50.9 / 绿 51.7 / 蓝 52.5 度）
-        vec3 secondaryCenter = vec3(0.888, 0.902, 0.916);
+    radiance = clamp(radiance, vec3(0.0), vec3(65000.0));
 
-        vec3 primaryBand = exp(-pow(
-            (antiSunAngle - primaryCenter) / vec3(0.010), vec3(2.0)));
-        vec3 secondaryBand = exp(-pow(
-            (antiSunAngle - secondaryCenter) / vec3(0.014), vec3(2.0)));
+    float totalLuma = max(dot(sunSky + moonSky, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
+    float aureoleLuma = dot(sunMieExcess, vec3(0.2126, 0.7152, 0.0722));
+    float aureoleRatio = clamp(aureoleLuma / totalLuma, 0.0, 1.0);
 
-        // 主虹内侧偏亮、外侧偏暗（真实彩虹的 Alexander 暗带在两者之间）
-        float alexanderDip =
-            1.0 - 0.55 * exp(-pow((antiSunAngle - 0.815) / 0.022, 2.0));
-
-        // 太阳越低，反日点越高、可见的虹弧越长
-        float lowSunVisibility =
-            smoothstep(0.75, 0.05, sunElevationB);
-
-        vec3 bow =
-            (primaryBand + secondaryBand * 0.28) * alexanderDip *
-            lowSunVisibility * rainSky;
-
-        // 2026-11-13 修正（自查）：彩虹是**散射的太阳光**，亮度正比于太阳辐照，
-        // 与本像素当前的天空亮度无关。旧版乘 skyLuma ⇒ 黄昏偏暗、正午偏亮，
-        // 缩放方向是反的。这里改为固定辐亮度系数 + 低太阳增强（路径更长、
-        // 色散更明显），与像素亮度解耦。
-        // 夜里不会误亮：上面已经要求 sunElevationB > 0。
-        radiance += bow * SKY_RAINBOW_STRENGTH * lowSunVisibility;
-    }
-
-#if SKY_ATM_EXPOSURE_V2
-    radiance = clamp(radiance * cam.skyParams1.z, 0.0, 16.0);
-#else
-    radiance = clamp(radiance * cam.skyParams1.z, 0.0, 8.0);
-#endif
-    float rCam = length(cameraKm);
-    float muSun = dot(cameraKm, sunDirB) / rCam;
-    vec3 sunTrans = GetTransmittanceToSun(
-        ATMOSPHERE, brunetonTransmittance, rCam, muSun);
+    vec3 sunTrans = skyHilTransmittanceToSun(skyHilTransmittanceLut, rCamKm, sunDir.y);
     float lumaT = max(dot(sunTrans, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
     vec3 normalizedTint = min(sunTrans / lumaT, vec3(4.0));
-    float spectralLuma = max(
-        dot(spectral, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
-    float aureoleLuma = dot(
-        spectralAureoleB, vec3(0.2126, 0.7152, 0.0722));
-    imageStore(skyScatteringOutput, pixel,
-        vec4(radiance, clamp(aureoleLuma / spectralLuma, 0.0, 1.0)));
-    imageStore(skyTransmittanceOutput, pixel,
-        vec4(normalizedTint, lumaT));
-    return;
-#else
-    float cameraAltitude = max(cam.playerPositionAndWater.y, 0.0) / 1000.0;
-    vec3 cameraKm = vec3(0.0, EARTH_RADIUS + cameraAltitude, 0.0);
-    vec3 sunDir = sunDirection();
-    vec3 lightColor = sunColor(sunDir);
-    float sunElevation = sunDir.y;
 
-    float rainSky = clamp(cam.weatherParams.x, 0.0, 1.0);
-    float thunderSky = clamp(cam.weatherParams.y, 0.0, 1.0);
-    float rainMieScale = 1.0 + rainSky * 2.5;
-    float rainDim = mix(1.0, 0.35, rainSky);
-    float rainDesat = rainSky * 0.55;
-
-    float atmosphereEntry;
-    float atmosphereExit;
-    float groundEntry;
-    float groundExit;
-    bool hitsAtmosphere = intersectSphere(cameraKm, direction, EARTH_RADIUS + ATMOSPHERE_HEIGHT,
-        atmosphereEntry, atmosphereExit);
-    bool hitsGround = intersectSphere(cameraKm, direction, EARTH_RADIUS, groundEntry, groundExit);
-    float marchEnd = hitsAtmosphere ? atmosphereExit : 0.0;
-    if(hitsGround && groundEntry > 0.0)
-    {
-        marchEnd = min(marchEnd, groundEntry);
-    }
-    if(marchEnd <= 0.0)
-    {
-        imageStore(skyScatteringOutput, pixel, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(skyTransmittanceOutput, pixel, vec4(1.0, 1.0, 1.0, 1.0));
-        return;
-    }
-
-    float stepLength = (marchEnd - atmosphereEntry) / float(VIEW_STEPS);
-    float aureoleScale = cam.skyParams0.y / HALO_SLIDER_DEFAULT * AUREOLE_SCALE_AT_DEFAULT;
-
-    float sunAmount = smoothstep(-0.12, 0.30, sunElevation);
-    float twilightAmount = smoothstep(-0.45, -0.03, sunElevation) *
-        (1.0 - smoothstep(-0.03, 0.25, sunElevation));
-    float nightAmount = smoothstep(-0.03, -0.35, sunElevation);
-    vec3 twilightBand = twilightPalette(sunElevation);
-#if 0
-    const float TWILIGHT_WIDE_STRENGTH = 0.22;
-    const float TWILIGHT_WIDE_ZENITH_FADE = 0.45;
-    float twilightWide = smoothstep(-0.35, 0.90, dot(direction, sunDir)) *
-        mix(1.0, 1.0 - TWILIGHT_WIDE_ZENITH_FADE,
-            smoothstep(0.20, 0.90, directionElevation));
-#endif
-    float sunCap = smoothstep(SUN_CAP_COS_OUTER, SUN_CAP_COS_INNER,
-        dot(direction, sunDir));
-    float horizonWarm = 1.0 - smoothstep(0.0, HORIZON_WARM_TOP, directionElevation);
-    float warmGate = max(sunCap, horizonWarm);
-    float lowSun = 1.0 - smoothstep(0.10, 0.35, sunElevation);
-    float zenithBlueWeight = lowSun * smoothstep(0.015, 0.15, directionElevation);
-    vec3 sunAmbientColor = mix(lightColor, vec3(0.60, 0.72, 1.00),
-        zenithBlueWeight);
-    float sunsetWeight = 1.0 - smoothstep(0.04, 0.22, sunElevation);
-    vec3 skyLightColor = mix(lightColor, vec3(1.0),
-        (1.0 - warmGate) * sunsetWeight);
-    vec3 ambient =
-        sunAmbientColor * (0.05 + 0.30 * sunAmount) * sunAmount
-        + twilightBand * TWILIGHT_HORIZON_STRENGTH * twilightAmount * horizonWarm
-        + twilightBand * TWILIGHT_CAP_STRENGTH * twilightAmount * sunCap
-        + vec3(0.30, 0.42, 0.85) * 0.22 * nightAmount;
-
-    float odR = 0.0;
-    float odM = 0.0;
-    float odO = 0.0;
-    vec3 radiance = vec3(0.0);
-    vec3 aureoleRadiance = vec3(0.0);
-
-    for(int step = 0; step < VIEW_STEPS; ++step)
-    {
-        vec3 position = cameraKm + direction * (atmosphereEntry + (float(step) + 0.5) * stepLength);
-        float altitude = length(position) - EARTH_RADIUS;
-        vec3 densities = atmosphereDensities(altitude);
-
-        float sunEntry;
-        float sunExit;
-        float sunGroundEntry;
-        float sunGroundExit;
-        bool sunHitsAtmosphere = intersectSphere(position, sunDir, EARTH_RADIUS + ATMOSPHERE_HEIGHT,
-            sunEntry, sunExit);
-        bool sunHitsGround = intersectSphere(position, sunDir, EARTH_RADIUS,
-            sunGroundEntry, sunGroundExit);
-        float lightTransmittance = 0.0;
-        if(sunHitsAtmosphere && sunExit > 0.0 && !(sunHitsGround && sunGroundEntry > 0.0 && sunGroundEntry < sunExit))
-        {
-            float lightStep = sunExit / float(LIGHT_STEPS);
-            float lodR = 0.0;
-            float lodM = 0.0;
-            float lodO = 0.0;
-            for(int lightStepIndex = 0; lightStepIndex < LIGHT_STEPS; ++lightStepIndex)
-            {
-                vec3 lightPosition = position + sunDir * ((float(lightStepIndex) + 0.5) * lightStep);
-                vec3 lightDensities = atmosphereDensities(length(lightPosition) - EARTH_RADIUS);
-                lodR += lightDensities.x * lightStep;
-                lodM += lightDensities.y * lightStep * rainMieScale;
-                lodO += lightDensities.z * lightStep;
-            }
-            lightTransmittance = exp(-(scalarExtinction(RAYLEIGH_BETA) * lodR +
-                scalarExtinction(MIE_BETA) * lodM +
-                scalarExtinction(OZONE_BETA) * lodO * cam.skyParams1.w));
-        }
-
-        float viewCosine = dot(direction, sunDir);
-        vec3 baseRadiance =
-            skyLightColor * lightTransmittance * (RAYLEIGH_BETA * rayleighPhase(viewCosine))
-            + ambient * (RAYLEIGH_BETA * 0.06 + MIE_BETA * 0.5 * rainMieScale)
-            * exp(-(odR + odM) * 0.3);
-        vec3 aureoleSample =
-            lightColor * lightTransmittance *
-            (MIE_BETA * miePhase(viewCosine) * aureoleScale * rainMieScale);
-        float viewTransmittance = exp(-(scalarExtinction(RAYLEIGH_BETA) * odR +
-            scalarExtinction(MIE_BETA) * odM +
-            scalarExtinction(OZONE_BETA) * odO * cam.skyParams1.w));
-        radiance += baseRadiance * viewTransmittance * stepLength;
-        aureoleRadiance += aureoleSample * viewTransmittance * stepLength;
-
-        odR += densities.x * stepLength;
-        odM += densities.y * stepLength * rainMieScale;
-        odO += densities.z * stepLength;
-    }
-
-    vec3 skyRadiance = radiance * cam.skyParams1.z + aureoleRadiance;
-    float rainLuma = dot(skyRadiance, vec3(0.2126, 0.7152, 0.0722));
-    skyRadiance = mix(skyRadiance, vec3(rainLuma), rainDesat) * rainDim *
-        mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunderSky);
-    radiance = clamp(skyRadiance * EXPOSURE, 0.0, 8.0);
-    radiance += lightningFlashEnvelope() * vec3(1.6, 1.75, 2.0);
-    vec3 perChannelTransmittance = exp(-(RAYLEIGH_BETA * odR +
-        MIE_BETA * odM + OZONE_BETA * odO * cam.skyParams1.w));
-    float luminanceT = max(dot(perChannelTransmittance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
-    vec3 normalizedTint = min(perChannelTransmittance / luminanceT, vec3(4.0));
-    float skyRadianceLuma = max(
-        dot(skyRadiance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
-    float aureoleLuma = dot(
-        aureoleRadiance, vec3(0.2126, 0.7152, 0.0722));
-    imageStore(skyScatteringOutput, pixel,
-        vec4(radiance, clamp(aureoleLuma / skyRadianceLuma, 0.0, 1.0)));
-    imageStore(skyTransmittanceOutput, pixel,
-        vec4(normalizedTint, luminanceT));
-#endif
+    imageStore(skyScatteringOutput, pixel, vec4(radiance, aureoleRatio));
+    imageStore(skyTransmittanceOutput, pixel, vec4(normalizedTint, lumaT));
 }

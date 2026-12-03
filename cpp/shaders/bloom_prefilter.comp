@@ -3,64 +3,115 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout(push_constant) uniform BloomPrefilterPush
+{
+    float manualEV;
+    float gainR;
+    float gainG;
+    float gainB;
+    float threshold;
+    float softKnee;
+    float fireflyClamp;
+} pc;
+
 layout(binding = 0, set = 0) uniform sampler2D bloomSceneImage;
+layout(binding = 1, set = 0, rgba16f) uniform writeonly image2D bloomMipImage;
+layout(std430, binding = 2, set = 0) readonly buffer AeState
+{
+    float exposureEV;      // AE 实际施加的 EV（见 rr_ae_adapt.comp），AE 关闭时为 0
+    float targetEV;
+    float avgLogLuma;
+    uint sampleCount;
+    float cloudWhite;
+};
 
-layout(binding = 1, set = 0, rgba16f) uniform image2D bloomMipImage;
-
-const float BLOOM_THRESHOLD = 1.0;
-const float BLOOM_SOFT_KNEE = 0.5;
-
-// Karis 加权平均用的亮度（避免单个极亮像素主导整块，那是泛光"爬行/颗粒"的主因）。
 float brightnessOf(vec3 color)
 {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// 软膝阈值：返回"该像素应当贡献多少"（0..1），乘回颜色。
-vec3 applySoftThreshold(vec3 color)
+float karisWeight(vec3 color)
 {
-    float brightness = max(color.r, max(color.g, color.b));
-    float knee = BLOOM_THRESHOLD * BLOOM_SOFT_KNEE + 1.0e-5;
-    float soft = clamp(brightness - BLOOM_THRESHOLD + knee, 0.0, 2.0 * knee);
-    soft = soft * soft / (4.0 * knee);
-    float contribution = max(soft, brightness - BLOOM_THRESHOLD) /
-        max(brightness, 1.0e-5);
+    return 1.0 / (1.0 + max(brightnessOf(color), 0.0));
+}
+
+vec3 sampleThresholded(vec2 uv, vec3 toExposed)
+{
+    vec3 color = textureLod(bloomSceneImage, uv, 0.0).rgb;
+    color = mix(color, vec3(0.0), isnan(color));
+    color = mix(color, vec3(0.0), isinf(color));
+    color = max(color, vec3(0.0));
+    color *= toExposed;
+
+    // Soft firefly clamp before thresholding so single-texel specular spikes
+    // do not explode into pulsing blocks across mip levels.
+    const float luma = brightnessOf(color);
+    const float fc = max(pc.fireflyClamp, 1.0);
+    if(luma > fc)
+    {
+        const float excess = luma - fc;
+        const float clampedLuma = fc + fc * (excess / (excess + fc));
+        color *= clampedLuma / max(luma, 1.0e-5);
+    }
+
+    const float brightness = max(color.r, max(color.g, color.b));
+    const float threshold = max(pc.threshold, 0.0);
+    const float knee = threshold * clamp(pc.softKnee, 0.01, 1.0) + 1.0e-5;
+    float soft = clamp(brightness - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee);
+    const float contribution = max(soft, brightness - threshold) / max(brightness, 1.0e-5);
     return color * contribution;
 }
 
 void main()
 {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 dstSize = imageSize(bloomMipImage);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 dstSize = imageSize(bloomMipImage);
     if(any(greaterThanEqual(pixel, dstSize)))
     {
         return;
     }
 
-    ivec2 srcSize = textureSize(bloomSceneImage, 0);
-    vec2 texel = 1.0 / vec2(srcSize);
-    vec2 uv = (vec2(pixel) + 0.5) / vec2(dstSize);
+    const float expScale = exp2(exposureEV + pc.manualEV);
+    const vec3 gain = max(vec3(pc.gainR, pc.gainG, pc.gainB), vec3(1.0e-3));
+    const vec3 toExposed = vec3(expScale) * gain;
+    const vec3 fromExposed = 1.0 / max(toExposed, vec3(1.0e-4));
 
-    vec3 a = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2(-2.0, -2.0), 0.0).rgb);
-    vec3 b = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 0.0, -2.0), 0.0).rgb);
-    vec3 c = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 2.0, -2.0), 0.0).rgb);
-    vec3 d = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2(-2.0,  0.0), 0.0).rgb);
-    vec3 e = applySoftThreshold(textureLod(bloomSceneImage, uv, 0.0).rgb);
-    vec3 f = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 2.0,  0.0), 0.0).rgb);
-    vec3 g = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2(-2.0,  2.0), 0.0).rgb);
-    vec3 h = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 0.0,  2.0), 0.0).rgb);
-    vec3 i = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 2.0,  2.0), 0.0).rgb);
+    const ivec2 srcSize = textureSize(bloomSceneImage, 0);
+    const vec2 texel = 1.0 / vec2(max(srcSize, ivec2(1)));
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(dstSize);
 
-    vec3 j = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2(-1.0, -1.0), 0.0).rgb);
-    vec3 k = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 1.0, -1.0), 0.0).rgb);
-    vec3 l = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2(-1.0,  1.0), 0.0).rgb);
-    vec3 m = applySoftThreshold(textureLod(bloomSceneImage, uv + texel * vec2( 1.0,  1.0), 0.0).rgb);
+    const vec3 a = sampleThresholded(uv + texel * vec2(-2.0, -2.0), toExposed);
+    const vec3 b = sampleThresholded(uv + texel * vec2( 0.0, -2.0), toExposed);
+    const vec3 c = sampleThresholded(uv + texel * vec2( 2.0, -2.0), toExposed);
+    const vec3 d = sampleThresholded(uv + texel * vec2(-2.0,  0.0), toExposed);
+    const vec3 e = sampleThresholded(uv, toExposed);
+    const vec3 f = sampleThresholded(uv + texel * vec2( 2.0,  0.0), toExposed);
+    const vec3 g = sampleThresholded(uv + texel * vec2(-2.0,  2.0), toExposed);
+    const vec3 h = sampleThresholded(uv + texel * vec2( 0.0,  2.0), toExposed);
+    const vec3 i = sampleThresholded(uv + texel * vec2( 2.0,  2.0), toExposed);
 
-    vec3 result =
-        e * 0.125 +
-        (a + c + g + i) * 0.03125 +
-        (b + d + f + h) * 0.0625 +
-        (j + k + l + m) * 0.125;
+    const vec3 j = sampleThresholded(uv + texel * vec2(-1.0, -1.0), toExposed);
+    const vec3 k = sampleThresholded(uv + texel * vec2( 1.0, -1.0), toExposed);
+    const vec3 l = sampleThresholded(uv + texel * vec2(-1.0,  1.0), toExposed);
+    const vec3 m = sampleThresholded(uv + texel * vec2( 1.0,  1.0), toExposed);
+
+    // 5-group Karis average (Call of Duty: Advanced Warfare) to eliminate subpixel bloom flicker.
+    const vec3 g0 = (j + k + l + m) * 0.25;
+    const vec3 g1 = (a + b + d + e) * 0.25;
+    const vec3 g2 = (b + c + e + f) * 0.25;
+    const vec3 g3 = (d + e + g + h) * 0.25;
+    const vec3 g4 = (e + f + h + i) * 0.25;
+
+    const float w0 = 0.5 * karisWeight(g0);
+    const float w1 = 0.125 * karisWeight(g1);
+    const float w2 = 0.125 * karisWeight(g2);
+    const float w3 = 0.125 * karisWeight(g3);
+    const float w4 = 0.125 * karisWeight(g4);
+
+    const vec3 num = g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4;
+    const float den = max(w0 + w1 + w2 + w3 + w4, 1.0e-5);
+    const vec3 result = (num / den) * fromExposed;
 
     imageStore(bloomMipImage, pixel, vec4(result, 1.0));
 }

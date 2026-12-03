@@ -106,7 +106,6 @@ public final class RTXSettingsConfig {
             0.0001f;
 
 
-
     private static float pomDepth =
             0.03f;
 
@@ -160,8 +159,12 @@ public final class RTXSettingsConfig {
 
     private static int builtinLodDistanceChunks = 96;
 
+    private static int builtinLodQuality = 2;
+
     private static float postBloomStrength =
             0.0f;
+    private static float postSharpenStrength =
+            0.20f;
 
     private static float postGainR =
             1.0f;
@@ -170,19 +173,29 @@ public final class RTXSettingsConfig {
     private static float postGainB =
             1.0f;
 
+    // 2026-11-29 色彩管理（后处理页「色彩管理」组；C++ 侧走 post UBO binding 5）。
+    // 全部出厂值都是"零影响"：6500 K / tint 0 = 严格单位阵，203 / 1000 nits 与
+    // 原来的编译期常量一致，色域压缩 0 = 关，抖动 1 = 现状。
+    private static float colorManageKelvin = 6500.0f;
+    private static float colorManageTint = 0.0f;
+    private static float hdrReferenceWhiteNits = 203.0f;
+    private static float hdrPeakNits = 1000.0f;
+    private static float gamutCompress = 0.0f;
+    private static float postDitherScale = 1.0f;
+    // Missing/invalid old-save key defaults to the endpoint-preserving curve.
+    private static int postContrastCurve = 1;
+
     public static final SunVisualSettings DEFAULT_SUN_VISUAL_SETTINGS =
-            new SunVisualSettings(0.98f, 0.12f, 0.30f);
+            new SunVisualSettings(1.00f, 0.53f);
 
     private static SunVisualSettings sunVisualSettings =
             DEFAULT_SUN_VISUAL_SETTINGS;
 
+    public static final PhysicalAtmosphereSettings DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS =
+            new PhysicalAtmosphereSettings(1.0f, 1.0f, 0.80f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.20f);
 
-
-    public static final AtmosphereSettings DEFAULT_ATMOSPHERE_SETTINGS =
-            new AtmosphereSettings(2.00f, 1.00f, true, 0.60f, 0.70f);
-
-    private static AtmosphereSettings atmosphereSettings =
-            DEFAULT_ATMOSPHERE_SETTINGS;
+    private static PhysicalAtmosphereSettings physicalAtmosphereSettings =
+            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS;
 
     private static float powderStrength =
             1.0f;
@@ -190,14 +203,6 @@ public final class RTXSettingsConfig {
     private static float cloudSunForwardScattering =
             1.0f;
 
-    // 2026-11-01 天空散射模型：0 = Bruneton 预计算 LUT（出厂），1 = Hillaire 结构
-    // （逐像素 march + 解析多次散射，见 cpp/shaders/sky_hillaire_common.glsl）。
-    // 车道 = CameraUBO.skyModelParams.x / .y。
-    private static int skyModel = 0;
-    private static float skyModelScale = 1.0f;
-    // 2026-11-01：夜间天空底光 / 雨天压暗倍率（CameraUBO.skyModelParams.z / .w）
-    private static float nightSkyAmbientScale = 1.0f;
-    private static float rainSkyDimScale = 1.0f;
     // 2026-11-16 月光两旋钮（CameraUBO.moonParams.x / .y）：
     //   moonLightFloor  = 月光能量地板（新月夜 = 满月的这一比例；0 = 纯物理）
     //   moonDaylightDim = 白天月亮亮度（占夜间基准的比例；1 = 不压暗）
@@ -293,6 +298,11 @@ public final class RTXSettingsConfig {
 
     private static final int CLOUD_MODEL_VERSION = 2;
     private static final int WATER_WAVE_VERSION = 1;
+    // 2026-11-29：曝光/天空标定迁移（一次性）。见 load() 里对应分支。
+    // 2026-11-30 升到 2：Hillaire 天穹辐亮度标定从 18 改到 4.5（滑条 1.0 = 晴朗
+    // 正午），旧口径下被压到 0.1 一类的存档值在新口径里等于几乎全黑，必须一次性
+    // 抬回 1.0，否则用户面对的仍是"整条滑条失效"。
+    private static final int EXPOSURE_CALIBRATION_VERSION = 2;
 
     public static final float[] DEFAULT_CLOUD_HP = {
             0.55f, 0.7f, 0.85f, 0.08f, 0.4f, 0.15f, 0.75f, 2.0f, 0.45f, 0.45f, 2.2f, 1.0f, 1.0f, 0.25f, 0.35f, 0.6f, 0.85f, 0.3f, 0.6f, 1.0f, 0.0f, 1.0f, 0.1f, 1.0f, 0.5f, 1.0f, 0.3f, 1.0f
@@ -1527,11 +1537,15 @@ public final class RTXSettingsConfig {
                 throw new IllegalArgumentException("Invalid post processing settings");
         }
 
-        /** setPostProcessingParams 的 8 个 lane（远云距离走独立的 setRrGuideSettings）。 */
+        /**
+         * 本记录里属于显示后处理的 5 个 lane（tonemap / 自动曝光幅度 / 对比 / 饱和 / gamma），
+         * 顺序与 NativeVulkan.setPostProcessingParams 的 lane 0..4 一致；其余字段
+         * （镜像弹射 / TLAS 剔除 → setRayTracingCullParams，远云距离 → setRrGuideSettings）
+         * 不属于后处理。
+         */
         public float[] toParamArray() {
             return new float[] {
-                tonemapMode, exposureStrength, contrast, saturation, gamma,
-                mirrorBounceCount, tlasCullDistance, tlasFrustumCullMargin };
+                tonemapMode, exposureStrength, contrast, saturation, gamma };
         }
     }
     private static PostProcessingSettings postProcessingSettings = new PostProcessingSettings(
@@ -1715,9 +1729,9 @@ public final class RTXSettingsConfig {
     }
 
     public static final CloudSettings DEFAULT_CLOUD_SETTINGS =
-            new CloudSettings(true, 1200.0f, 1800.0f, 0.55f, 2.8f,
+            new CloudSettings(true, 1500.0f, 2400.0f, 0.45f, 1.80f,
                     0.25f, 11.5f, 2.0f, 1, 0.55f, 1.0f, 0.33f,
-                    1.79f);
+                    1.00f);
 
     private static CloudSettings cloudSettings =
             DEFAULT_CLOUD_SETTINGS;
@@ -1778,13 +1792,19 @@ public final class RTXSettingsConfig {
     // 云固定走 RR 之前的旧合成档。旧存档里的同名 key 会被 Gson 直接忽略。
 
     private static int cloudResFloorPercent =
-            0;
+            85;
 
     private static int cloudTemporalMode =
-            2;
+            1;
 
     private static float cloudFarStepDensity =
             0.45f;
+
+    private static float cloudClusterBreakup =
+            0.75f;
+
+    private static float cloudOnlineResidual =
+            0.75f;
 
 
     private static int giRoulette =
@@ -2020,6 +2040,30 @@ public final class RTXSettingsConfig {
         final int clamped = Math.max(0, Math.min(2, mode));
         if (cloudTemporalMode != clamped) {
             cloudTemporalMode = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudClusterBreakup() {
+        return cloudClusterBreakup;
+    }
+
+    public static synchronized void setCloudClusterBreakup(float value) {
+        final float clamped = Math.max(0.0f, Math.min(1.5f, Float.isFinite(value) ? value : 0.75f));
+        if (Float.compare(cloudClusterBreakup, clamped) != 0) {
+            cloudClusterBreakup = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudOnlineResidual() {
+        return cloudOnlineResidual;
+    }
+
+    public static synchronized void setCloudOnlineResidual(float value) {
+        final float clamped = Math.max(0.0f, Math.min(1.0f, Float.isFinite(value) ? value : 0.75f));
+        if (Float.compare(cloudOnlineResidual, clamped) != 0) {
+            cloudOnlineResidual = clamped;
             markDirty();
         }
     }
@@ -2497,6 +2541,18 @@ public final class RTXSettingsConfig {
         }
     }
 
+    public static synchronized int getBuiltinLodQuality() {
+        return builtinLodQuality;
+    }
+
+    public static synchronized void setBuiltinLodQuality(int quality) {
+        final int clamped = Math.max(0, Math.min(4, quality));
+        if (builtinLodQuality != clamped) {
+            builtinLodQuality = clamped;
+            markDirty();
+        }
+    }
+
     public static synchronized float getPostBloomStrength() {
         return postBloomStrength;
     }
@@ -2520,6 +2576,126 @@ public final class RTXSettingsConfig {
 
         if (Float.compare(postBloomStrength, rounded) != 0) {
             postBloomStrength = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getPostSharpenStrength() {
+        return postSharpenStrength;
+    }
+
+    // ===== 2026-11-29 色彩管理 =====
+    public static synchronized float getColorManageKelvin() {
+        return colorManageKelvin;
+    }
+
+    public static synchronized void setColorManageKelvin(float value) {
+        if(!Float.isFinite(value) || value < 2000.0f || value > 15000.0f) {
+            throw new IllegalArgumentException("Invalid color temperature: " + value);
+        }
+        float rounded = Math.round(value / 50.0f) * 50.0f;
+        if(Float.compare(colorManageKelvin, rounded) != 0) {
+            colorManageKelvin = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getColorManageTint() {
+        return colorManageTint;
+    }
+
+    public static synchronized void setColorManageTint(float value) {
+        if(!Float.isFinite(value) || value < -1.0f || value > 1.0f) {
+            throw new IllegalArgumentException("Invalid color tint: " + value);
+        }
+        float rounded = Math.round(value * 100.0f) / 100.0f;
+        if(Float.compare(colorManageTint, rounded) != 0) {
+            colorManageTint = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getHdrReferenceWhiteNits() {
+        return hdrReferenceWhiteNits;
+    }
+
+    public static synchronized void setHdrReferenceWhiteNits(float value) {
+        if(!Float.isFinite(value) || value < 80.0f || value > 500.0f) {
+            throw new IllegalArgumentException("Invalid HDR reference white: " + value);
+        }
+        float rounded = Math.round(value);
+        if(Float.compare(hdrReferenceWhiteNits, rounded) != 0) {
+            hdrReferenceWhiteNits = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getHdrPeakNits() {
+        return hdrPeakNits;
+    }
+
+    public static synchronized void setHdrPeakNits(float value) {
+        if(!Float.isFinite(value) || value < 400.0f || value > 4000.0f) {
+            throw new IllegalArgumentException("Invalid HDR peak nits: " + value);
+        }
+        float rounded = Math.round(value / 50.0f) * 50.0f;
+        if(Float.compare(hdrPeakNits, rounded) != 0) {
+            hdrPeakNits = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getGamutCompress() {
+        return gamutCompress;
+    }
+
+    public static synchronized void setGamutCompress(float value) {
+        if(!Float.isFinite(value) || value < 0.0f || value > 1.0f) {
+            throw new IllegalArgumentException("Invalid gamut compress: " + value);
+        }
+        float rounded = Math.round(value * 100.0f) / 100.0f;
+        if(Float.compare(gamutCompress, rounded) != 0) {
+            gamutCompress = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getPostDitherScale() {
+        return postDitherScale;
+    }
+
+    public static synchronized int getPostContrastCurve() {
+        return postContrastCurve;
+    }
+
+    public static synchronized void setPostContrastCurve(int value) {
+        if(value < 0 || value > 1) {
+            throw new IllegalArgumentException("Invalid contrast curve: " + value);
+        }
+        if(postContrastCurve != value) {
+            postContrastCurve = value;
+            markDirty();
+        }
+    }
+
+    public static synchronized void setPostDitherScale(float value) {
+        if(!Float.isFinite(value) || value < 0.0f || value > 2.0f) {
+            throw new IllegalArgumentException("Invalid dither scale: " + value);
+        }
+        float rounded = Math.round(value * 100.0f) / 100.0f;
+        if(Float.compare(postDitherScale, rounded) != 0) {
+            postDitherScale = rounded;
+            markDirty();
+        }
+    }
+
+    public static synchronized void setPostSharpenStrength(float value) {
+        if(!Float.isFinite(value) || value < 0.0f || value > 1.0f) {
+            throw new IllegalArgumentException("Invalid sharpen strength: " + value);
+        }
+        float rounded = Math.round(value * 100.0f) / 100.0f;
+        if(Float.compare(postSharpenStrength, rounded) != 0) {
+            postSharpenStrength = rounded;
             markDirty();
         }
     }
@@ -2612,16 +2788,17 @@ public final class RTXSettingsConfig {
         }
     }
 
-    public static synchronized AtmosphereSettings getAtmosphereSettings() {
-        return atmosphereSettings;
+
+    public static synchronized PhysicalAtmosphereSettings getPhysicalAtmosphereSettings() {
+        return physicalAtmosphereSettings;
     }
 
-    public static synchronized void setAtmosphereSettings(AtmosphereSettings settings) {
+    public static synchronized void setPhysicalAtmosphereSettings(PhysicalAtmosphereSettings settings) {
         if(settings == null) {
-            throw new IllegalArgumentException("Atmosphere settings must not be null");
+            throw new IllegalArgumentException("Physical atmosphere settings must not be null");
         }
-        if(!atmosphereSettings.equals(settings)) {
-            atmosphereSettings = settings;
+        if(!physicalAtmosphereSettings.equals(settings)) {
+            physicalAtmosphereSettings = settings;
             markDirty();
         }
     }
@@ -2639,52 +2816,6 @@ public final class RTXSettingsConfig {
             powderStrength = rounded;
             markDirty();
         }
-    }
-
-    public static synchronized int getSkyModel() {
-        return skyModel;
-    }
-
-    public static synchronized void setSkyModel(int value) {
-        int clamped = Math.max(0, Math.min(1, value));
-        if(skyModel != clamped) {
-            skyModel = clamped;
-            markDirty();
-        }
-    }
-
-    public static synchronized float getSkyModelScale() {
-        return skyModelScale;
-    }
-
-    public static synchronized void setSkyModelScale(float value) {
-        if(!Float.isFinite(value) || value < 0.05f || value > 8.0f) {
-            throw new IllegalArgumentException("Invalid sky model scale: " + value);
-        }
-        float rounded = Math.round(value * 20.0f) / 20.0f;
-        if(Float.compare(skyModelScale, rounded) != 0) {
-            skyModelScale = rounded;
-            markDirty();
-        }
-    }
-
-    public static synchronized float getNightSkyAmbientScale() {
-        return nightSkyAmbientScale;
-    }
-
-    public static synchronized void setNightSkyAmbientScale(float value) {
-        if(!Float.isFinite(value) || value < 0.0f || value > 2.0f) {
-            throw new IllegalArgumentException("Invalid night sky ambient scale: " + value);
-        }
-        float rounded = Math.round(value * 20.0f) / 20.0f;
-        if(Float.compare(nightSkyAmbientScale, rounded) != 0) {
-            nightSkyAmbientScale = rounded;
-            markDirty();
-        }
-    }
-
-    public static synchronized float getRainSkyDimScale() {
-        return rainSkyDimScale;
     }
 
     public static synchronized float getFogShapeStrength() {
@@ -2743,17 +2874,6 @@ public final class RTXSettingsConfig {
         float rounded = Math.round(value * 20.0f) / 20.0f;
         if(Float.compare(moonDaylightDim, rounded) != 0) {
             moonDaylightDim = rounded;
-            markDirty();
-        }
-    }
-
-    public static synchronized void setRainSkyDimScale(float value) {
-        if(!Float.isFinite(value) || value < 0.0f || value > 2.0f) {
-            throw new IllegalArgumentException("Invalid rain sky dim scale: " + value);
-        }
-        float rounded = Math.round(value * 20.0f) / 20.0f;
-        if(Float.compare(rainSkyDimScale, rounded) != 0) {
-            rainSkyDimScale = rounded;
             markDirty();
         }
     }
@@ -3251,6 +3371,8 @@ public final class RTXSettingsConfig {
 
             builtinLodDistanceChunks = 96;
 
+            builtinLodQuality = 2;
+
             cloudSettings = DEFAULT_CLOUD_SETTINGS;
 
             hdrEnabled =
@@ -3333,7 +3455,10 @@ public final class RTXSettingsConfig {
 
                 builtinLodDistanceChunks = 96;
 
+                builtinLodQuality = 2;
+
                 sunVisualSettings = DEFAULT_SUN_VISUAL_SETTINGS;
+
 
                 cloudSettings = DEFAULT_CLOUD_SETTINGS;
 
@@ -3365,13 +3490,19 @@ public final class RTXSettingsConfig {
                         true;
 
                 cloudResFloorPercent =
-                        0;
+                        85;
 
                 cloudTemporalMode =
-                        2;
+                        1;
 
                 cloudFarStepDensity =
                         0.45f;
+
+                cloudClusterBreakup =
+                        0.75f;
+
+                cloudOnlineResidual =
+                        0.75f;
                 giRoulette =
                         1;
 
@@ -3405,16 +3536,12 @@ public final class RTXSettingsConfig {
                 galaxySettings =
                         DEFAULT_GALAXY_SETTINGS;
 
-                atmosphereSettings =
-                        DEFAULT_ATMOSPHERE_SETTINGS;
+                physicalAtmosphereSettings =
+                        DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS;
 
                 powderStrength =
                         3.0f;
 
-                skyModel = 0;
-                skyModelScale = 1.0f;
-                nightSkyAmbientScale = 1.0f;
-                rainSkyDimScale = 1.0f;
                 moonLightFloor = 0.35f;
                 moonDaylightDim = 0.85f;
                 fogShapeStrength = 1.0f;
@@ -3589,6 +3716,7 @@ public final class RTXSettingsConfig {
 
             builtinLodEnabled = data.builtinLodEnabled == null || data.builtinLodEnabled;
             builtinLodDistanceChunks = validSetting(data.builtinLodDistanceChunks, 96, 32, 256);
+            builtinLodQuality = validSetting(data.builtinLodQuality, 2, 0, 4);
 
             if(data.postBloomStrength != null &&
                     Float.isFinite(data.postBloomStrength) &&
@@ -3606,39 +3734,63 @@ public final class RTXSettingsConfig {
                         0.0f;
 
             }
+            if(data.postSharpenStrength != null &&
+                    Float.isFinite(data.postSharpenStrength) &&
+                    data.postSharpenStrength >= 0.0f &&
+                    data.postSharpenStrength <= 1.0f) {
+                postSharpenStrength = Math.round(data.postSharpenStrength * 100.0f) / 100.0f;
+            } else {
+                postSharpenStrength = 0.20f;
+            }
 
             postGainR = validCloudSetting(data.postGainR, 1.0f, 0.25f, 2.5f, 0.05f);
             postGainG = validCloudSetting(data.postGainG, 1.0f, 0.25f, 2.5f, 0.05f);
             postGainB = validCloudSetting(data.postGainB, 1.0f, 0.25f, 2.5f, 0.05f);
 
+            // 2026-11-29 色彩管理（旧存档没有这些键 ⇒ 全部落到"零影响"出厂值）。
+            colorManageKelvin = validCloudSetting(
+                    data.colorManageKelvin, 6500.0f, 2000.0f, 15000.0f, 50.0f);
+            colorManageTint = validCloudSetting(
+                    data.colorManageTint, 0.0f, -1.0f, 1.0f, 0.01f);
+            hdrReferenceWhiteNits = validCloudSetting(
+                    data.hdrReferenceWhiteNits, 203.0f, 80.0f, 500.0f, 1.0f);
+            hdrPeakNits = validCloudSetting(
+                    data.hdrPeakNits, 1000.0f, 400.0f, 4000.0f, 50.0f);
+            gamutCompress = validCloudSetting(
+                    data.gamutCompress, 0.0f, 0.0f, 1.0f, 0.01f);
+            postDitherScale = validCloudSetting(
+                    data.postDitherScale, 1.0f, 0.0f, 2.0f, 0.01f);
+            postContrastCurve = data.postContrastCurve != null && data.postContrastCurve == 0 ? 0 : 1;
+
             sunVisualSettings = new SunVisualSettings(
                     validCloudSetting(data.sunDiskLuminance,
                             DEFAULT_SUN_VISUAL_SETTINGS.diskLuminance(), 0.0f, 8.0f, 0.01f),
-                    validCloudSetting(data.sunHaloStrength,
-                            DEFAULT_SUN_VISUAL_SETTINGS.haloStrength(), 0.0f, 1.0f, 0.01f),
                     validCloudSetting(data.sunAngularDiameterDegrees,
                             DEFAULT_SUN_VISUAL_SETTINGS.angularDiameterDegrees(), 0.10f, 2.00f, 0.01f)
             );
 
-            atmosphereSettings = new AtmosphereSettings(
+            physicalAtmosphereSettings = new PhysicalAtmosphereSettings(
+                    validCloudSetting(data.atmoRayleighScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.rayleighScale(), 0.2f, 3.0f, 0.05f),
+                    validCloudSetting(data.atmoMieDensityScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.mieDensityScale(), 0.05f, 5.0f, 0.05f),
+                    validCloudSetting(data.atmoMieAnisotropy,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.mieAnisotropy(), 0.40f, 0.92f, 0.01f),
+                    validCloudSetting(data.atmoOzoneScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.ozoneScale(), 0.0f, 3.0f, 0.05f),
+                    validCloudSetting(data.atmoMultiScatterScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.multiScatterScale(), 0.0f, 2.0f, 0.05f),
+                    validCloudSetting(data.atmoAerialPerspectiveScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.aerialPerspectiveScale(), 0.0f, 3.0f, 0.05f),
+                    validCloudSetting(data.atmoNightAirglowScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.nightAirglowScale(), 0.0f, 3.0f, 0.05f),
+                    validCloudSetting(data.rainSkyDimScale,
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.rainSkyDimScale(), 0.0f, 2.0f, 0.05f),
                     validCloudSetting(data.starIntensity,
-                            DEFAULT_ATMOSPHERE_SETTINGS.starIntensity(), 0.0f, 2.0f, 0.05f),
-                    validCloudSetting(data.sunTintStrength,
-                            DEFAULT_ATMOSPHERE_SETTINGS.sunTintStrength(), 0.0f, 1.0f, 0.01f),
-                    data.physicalSkyEnabled == null || data.physicalSkyEnabled,
-                    validCloudSetting(data.scatterIntensity,
-                            DEFAULT_ATMOSPHERE_SETTINGS.scatterIntensity(), 0.0f, 8.0f, 0.05f),
-                    validCloudSetting(data.ozoneStrength,
-                            DEFAULT_ATMOSPHERE_SETTINGS.ozoneStrength(), 0.0f, 2.0f, 0.05f)
+                            DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS.starIntensity(), 0.0f, 2.0f, 0.05f)
             );
 
             powderStrength = validCloudSetting(data.powderStrength, 1.0f, 0.0f, 3.0f, 0.05f);
-            skyModel = data.skyModel == null ? 0 : Math.max(0, Math.min(1, data.skyModel));
-            skyModelScale = validCloudSetting(data.skyModelScale, 1.0f, 0.05f, 8.0f, 0.05f);
-            nightSkyAmbientScale =
-                    validCloudSetting(data.nightSkyAmbientScale, 1.0f, 0.0f, 2.0f, 0.05f);
-            rainSkyDimScale =
-                    validCloudSetting(data.rainSkyDimScale, 1.0f, 0.0f, 2.0f, 0.05f);
             moonLightFloor =
                     validCloudSetting(data.moonLightFloor, 0.35f, 0.0f, 1.0f, 0.05f);
             moonDaylightDim =
@@ -3789,7 +3941,7 @@ public final class RTXSettingsConfig {
                         validCloudSetting(data.cloudPowderEffect, 0.65f, 0, 2, 0.05f),
                         validCloudSetting(data.cloudSilverSpread, 0.85f, 0, 2, 0.05f),
                         validCloudSetting(data.cloudSharpness, 0.75f, 0, 2, 0.05f),
-                        validCloudSetting(data.cloudBaseErosion, 0.55f, 0, 1.5f, 0.05f));
+                        validCloudSetting(data.cloudBaseErosion, 0.85f, 0, 1.5f, 0.05f));
 
                 if(data.cloudOverhaulVersion == null || data.cloudOverhaulVersion < CLOUD_OVERHAUL_VERSION) {
                     if(data.cloudAerialStrength == null || data.cloudAerialStrength <= 0.01f) {
@@ -3977,6 +4129,24 @@ public final class RTXSettingsConfig {
                     validCloudSetting(data.autoExposureCompensation,
                             0.0f, -2.0f, 2.0f, 0.1f);
 
+            // 2026-11-29 曝光/天空标定迁移（一次性，靠版本号只跑一次）：
+            //   ① autoExposureCompensation 的出厂语义变了两次 —— ACES2 显示锚点
+            //      +0.76 EV、天空辐亮度 3× 标定。老存档里手调的 +2.0 是旧口径下的
+            //      产物，换算到今天等于把测光目标定到平均亮度 1.22（+2.76 EV），
+            //      必然过曝，而且把自动曝光常年顶在 maxEV 天花板上（实测 76.1% 的
+            //      帧 targetEV 恒等于 maxEV），补偿滑条上半段完全失效。
+            //   ② scatterIntensity 在旧曝光口径下被压到很低（实测存档 0.1）。叠上
+            //      3× 标定后天空只剩 0.3×，与直射地面差近 10×，就是
+            //      "地表过曝 / 天空过暗" 的直接来源。
+            // 两项都只在版本号落后时做一次，之后用户怎么调都不会再被覆盖。
+            if(data.exposureCalibrationVersion == null
+                    || data.exposureCalibrationVersion < EXPOSURE_CALIBRATION_VERSION) {
+                if(Math.abs(autoExposureCompensation - 2.0f) < 0.05f) {
+                    autoExposureCompensation = 0.0f;
+                }
+                markDirty();
+            }
+
             fgFrameSync =
                     data.fgFrameSync == null || data.fgFrameSync;
 
@@ -4009,12 +4179,12 @@ public final class RTXSettingsConfig {
 
             cloudResFloorPercent =
                     data.cloudResFloorPercent == null
-                            ? 0
+                            ? 85
                             : Math.max(0, Math.min(100, data.cloudResFloorPercent));
 
             cloudTemporalMode =
                     data.cloudTemporalMode == null
-                            ? 2
+                            ? 1
                             : Math.max(0, Math.min(2, data.cloudTemporalMode));
 
             cloudFarStepDensity =
@@ -4022,6 +4192,18 @@ public final class RTXSettingsConfig {
                             !Float.isFinite(data.cloudFarStepDensity))
                             ? 0.45f
                 : Math.max(0.0f, Math.min(1.0f, data.cloudFarStepDensity));
+
+            cloudClusterBreakup =
+                    (data.cloudClusterBreakup == null ||
+                            !Float.isFinite(data.cloudClusterBreakup))
+                            ? 0.75f
+                            : Math.max(0.0f, Math.min(1.5f, data.cloudClusterBreakup));
+
+            cloudOnlineResidual =
+                    (data.cloudOnlineResidual == null ||
+                            !Float.isFinite(data.cloudOnlineResidual))
+                            ? 0.75f
+                            : Math.max(0.0f, Math.min(1.0f, data.cloudOnlineResidual));
 
             giRoulette =
                     data.giRoulette == null
@@ -4198,6 +4380,8 @@ public final class RTXSettingsConfig {
 
             builtinLodDistanceChunks = 96;
 
+            builtinLodQuality = 2;
+
             cloudSettings = DEFAULT_CLOUD_SETTINGS;
 
             hdrEnabled =
@@ -4256,16 +4440,12 @@ public final class RTXSettingsConfig {
             performanceSettings =
                     DEFAULT_PERFORMANCE_SETTINGS;
 
-            atmosphereSettings =
-                    DEFAULT_ATMOSPHERE_SETTINGS;
+            physicalAtmosphereSettings =
+                    DEFAULT_PHYSICAL_ATMOSPHERE_SETTINGS;
 
             powderStrength =
                     3.0f;
 
-            skyModel = 0;
-            skyModelScale = 1.0f;
-            nightSkyAmbientScale = 1.0f;
-            rainSkyDimScale = 1.0f;
             moonLightFloor = 0.35f;
             moonDaylightDim = 0.85f;
             fogShapeStrength = 1.0f;
@@ -4377,28 +4557,39 @@ public final class RTXSettingsConfig {
 
             data.builtinLodEnabled = builtinLodEnabled;
             data.builtinLodDistanceChunks = builtinLodDistanceChunks;
+            data.builtinLodQuality = builtinLodQuality;
 
             data.postBloomStrength =
                     postBloomStrength;
+            data.postSharpenStrength =
+                    postSharpenStrength;
 
             data.postGainR = postGainR;
             data.postGainG = postGainG;
             data.postGainB = postGainB;
 
+            // 2026-11-29 色彩管理
+            data.colorManageKelvin = colorManageKelvin;
+            data.colorManageTint = colorManageTint;
+            data.hdrReferenceWhiteNits = hdrReferenceWhiteNits;
+            data.hdrPeakNits = hdrPeakNits;
+            data.gamutCompress = gamutCompress;
+            data.postDitherScale = postDitherScale;
+            data.postContrastCurve = postContrastCurve;
+
             data.sunDiskLuminance = sunVisualSettings.diskLuminance();
-            data.sunHaloStrength = sunVisualSettings.haloStrength();
             data.sunAngularDiameterDegrees = sunVisualSettings.angularDiameterDegrees();
 
-            data.starIntensity = atmosphereSettings.starIntensity();
-            data.sunTintStrength = atmosphereSettings.sunTintStrength();
-            data.physicalSkyEnabled = atmosphereSettings.physicalSkyEnabled();
-            data.scatterIntensity = atmosphereSettings.scatterIntensity();
-            data.ozoneStrength = atmosphereSettings.ozoneStrength();
+            data.atmoRayleighScale = physicalAtmosphereSettings.rayleighScale();
+            data.atmoMieDensityScale = physicalAtmosphereSettings.mieDensityScale();
+            data.atmoMieAnisotropy = physicalAtmosphereSettings.mieAnisotropy();
+            data.atmoOzoneScale = physicalAtmosphereSettings.ozoneScale();
+            data.atmoMultiScatterScale = physicalAtmosphereSettings.multiScatterScale();
+            data.atmoAerialPerspectiveScale = physicalAtmosphereSettings.aerialPerspectiveScale();
+            data.atmoNightAirglowScale = physicalAtmosphereSettings.nightAirglowScale();
+            data.rainSkyDimScale = physicalAtmosphereSettings.rainSkyDimScale();
+            data.starIntensity = physicalAtmosphereSettings.starIntensity();
             data.powderStrength = powderStrength;
-            data.skyModel = skyModel;
-            data.skyModelScale = skyModelScale;
-            data.nightSkyAmbientScale = nightSkyAmbientScale;
-            data.rainSkyDimScale = rainSkyDimScale;
             data.moonLightFloor = moonLightFloor;
             data.moonDaylightDim = moonDaylightDim;
             data.fogShapeStrength = fogShapeStrength;
@@ -4415,6 +4606,7 @@ public final class RTXSettingsConfig {
 
             data.cloudModelVersion = CLOUD_MODEL_VERSION;
             data.waterWaveVersion = WATER_WAVE_VERSION;
+            data.exposureCalibrationVersion = EXPOSURE_CALIBRATION_VERSION;
             data.planeCloudEnabled = planeCloudSettings.enabled();
             data.planeCloudHeightOffset = planeCloudSettings.heightOffset();
             data.planeCloudScale = planeCloudSettings.scale();
@@ -4612,6 +4804,12 @@ public final class RTXSettingsConfig {
             data.cloudFarStepDensity =
                     cloudFarStepDensity;
 
+            data.cloudClusterBreakup =
+                    cloudClusterBreakup;
+
+            data.cloudOnlineResidual =
+                    cloudOnlineResidual;
+
             data.giRoulette =
                     giRoulette;
 
@@ -4717,7 +4915,7 @@ public final class RTXSettingsConfig {
                             + " LocalLightIntensity=" + localLightIntensity
                             + " DynLightIntensity=" + dynamicLightIntensity
                             + " Sun=" + sunVisualSettings
-                            + " Atmosphere=" + atmosphereSettings
+                            + " Atmosphere=" + physicalAtmosphereSettings
                             + " Powder=" + powderStrength
                             + " CloudSunForward=" + cloudSunForwardScattering
                             + " CloudMs=" + cloudMsSettings
@@ -4794,8 +4992,11 @@ public final class RTXSettingsConfig {
 
         Boolean builtinLodEnabled = null;
         Integer builtinLodDistanceChunks = null;
+        Integer builtinLodQuality = null;
 
         Float postBloomStrength =
+                null;
+        Float postSharpenStrength =
                 null;
 
         Float postGainR =
@@ -4805,20 +5006,28 @@ public final class RTXSettingsConfig {
         Float postGainB =
                 null;
 
+        // 2026-11-29 色彩管理（null ⇒ 旧存档，加载时落到零影响出厂值）
+        Float colorManageKelvin = null;
+        Float colorManageTint = null;
+        Float hdrReferenceWhiteNits = null;
+        Float hdrPeakNits = null;
+        Float gamutCompress = null;
+        Float postDitherScale = null;
+        Integer postContrastCurve = null;
+
         Float sunDiskLuminance;
-        Float sunHaloStrength;
         Float sunAngularDiameterDegrees;
 
-        Float starIntensity;
-        Float sunTintStrength;
-        Boolean physicalSkyEnabled;
-        Float scatterIntensity;
-        Float ozoneStrength;
-        Float powderStrength;
-        Integer skyModel;
-        Float skyModelScale;
-        Float nightSkyAmbientScale;
+        Float atmoRayleighScale;
+        Float atmoMieDensityScale;
+        Float atmoMieAnisotropy;
+        Float atmoOzoneScale;
+        Float atmoMultiScatterScale;
+        Float atmoAerialPerspectiveScale;
+        Float atmoNightAirglowScale;
         Float rainSkyDimScale;
+        Float starIntensity;
+        Float powderStrength;
         // 2026-11-16 月光两旋钮（CameraUBO.moonParams.x / .y）
         Float moonLightFloor;
         Float moonDaylightDim;
@@ -4843,6 +5052,7 @@ public final class RTXSettingsConfig {
 
         Integer cloudModelVersion;
         Integer waterWaveVersion;
+        Integer exposureCalibrationVersion;
         Float waterSssNonlinear;
         Float waterSssBoost;
         Float waterSssPhaseG;
@@ -5054,6 +5264,12 @@ public final class RTXSettingsConfig {
                 null;
 
         Float cloudFarStepDensity =
+                null;
+
+        Float cloudClusterBreakup =
+                null;
+
+        Float cloudOnlineResidual =
                 null;
 
         Integer giRoulette =
@@ -5401,35 +5617,45 @@ public final class RTXSettingsConfig {
 
     public record SunVisualSettings(
             float diskLuminance,
-            float haloStrength,
             float angularDiameterDegrees
     ) {
         public SunVisualSettings {
-            if(!Float.isFinite(diskLuminance) || !Float.isFinite(haloStrength) ||
+            if(!Float.isFinite(diskLuminance) ||
                     !Float.isFinite(angularDiameterDegrees) ||
                     diskLuminance < 0.0f || diskLuminance > 8.0f ||
-                    haloStrength < 0.0f || haloStrength > 1.0f ||
                     angularDiameterDegrees < 0.10f || angularDiameterDegrees > 2.00f) {
                 throw new IllegalArgumentException("Invalid sun visual settings");
             }
         }
     }
 
-    public record AtmosphereSettings(
-            float starIntensity,
-            float sunTintStrength,
-            boolean physicalSkyEnabled,
-            float scatterIntensity,
-            float ozoneStrength
+    public record PhysicalAtmosphereSettings(
+            float rayleighScale,
+            float mieDensityScale,
+            float mieAnisotropy,
+            float ozoneScale,
+            float multiScatterScale,
+            float aerialPerspectiveScale,
+            float nightAirglowScale,
+            float rainSkyDimScale,
+            float starIntensity
     ) {
-        public AtmosphereSettings {
-            if(!Float.isFinite(starIntensity) || !Float.isFinite(sunTintStrength) ||
-                    !Float.isFinite(scatterIntensity) || !Float.isFinite(ozoneStrength) ||
-                    starIntensity < 0.0f || starIntensity > 2.0f ||
-                    sunTintStrength < 0.0f || sunTintStrength > 1.0f ||
-                    scatterIntensity < 0.0f || scatterIntensity > 8.0f ||
-                    ozoneStrength < 0.0f || ozoneStrength > 2.0f) {
-                throw new IllegalArgumentException("Invalid atmosphere settings");
+        public PhysicalAtmosphereSettings {
+            if(!Float.isFinite(rayleighScale) || !Float.isFinite(mieDensityScale) ||
+                    !Float.isFinite(mieAnisotropy) || !Float.isFinite(ozoneScale) ||
+                    !Float.isFinite(multiScatterScale) || !Float.isFinite(aerialPerspectiveScale) ||
+                    !Float.isFinite(nightAirglowScale) || !Float.isFinite(rainSkyDimScale) ||
+                    !Float.isFinite(starIntensity) ||
+                    rayleighScale < 0.2f || rayleighScale > 3.0f ||
+                    mieDensityScale < 0.05f || mieDensityScale > 5.0f ||
+                    mieAnisotropy < 0.40f || mieAnisotropy > 0.92f ||
+                    ozoneScale < 0.0f || ozoneScale > 3.0f ||
+                    multiScatterScale < 0.0f || multiScatterScale > 2.0f ||
+                    aerialPerspectiveScale < 0.0f || aerialPerspectiveScale > 3.0f ||
+                    nightAirglowScale < 0.0f || nightAirglowScale > 3.0f ||
+                    rainSkyDimScale < 0.0f || rainSkyDimScale > 2.0f ||
+                    starIntensity < 0.0f || starIntensity > 2.0f) {
+                throw new IllegalArgumentException("Invalid physical atmosphere settings");
             }
         }
     }

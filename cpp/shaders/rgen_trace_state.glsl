@@ -327,6 +327,22 @@ const uint RT_STATE_GI_SKIP_CLOUDS_BIT       = 1u << 19u;
 // VPT_GLASS_CUTOUT_BORDER -> RT_HIT_OPAQUE, Voxy opaque, DH water) so
 // K1-Primary's ptLandingStore writes a valid identity for K2.
 const uint RT_STATE_K1_LANDING_BIT           = 1u << 21u;
+// 2026-11-28: Primary behind-glass transmission continuation ray (bit 22).
+// Tells material_resolve.glsl to use exact texelFetch(blockAtlas, ..., 0)
+// and skip secondary/GI mip biases so blocks seen behind glass stay sharp.
+const uint RT_STATE_EXACT_RECEIVER_BIT       = 1u << 22u;
+// 2026-11-28 Batch AS: Pack LabPBR 1.3 _s.B (porosity 0..64 / SSS 65..255)
+// into unused upper bits of payload.state without modifying HitPayload size.
+const uint ORION_STATE_HAS_LABPBR_B_BIT      = 1u << 23u;
+const uint ORION_STATE_LABPBR_B_SHIFT        = 24u;
+// 2026-12-01 (Caustica Ray Cone LOD): Pack 8-bit secondary ray cone spread [0, 0.35]
+// into ray-input bits 24..31 (unused on ray input; overwritten on output by makeHitState).
+const uint RT_STATE_CONE_SPREAD_SHIFT        = 24u;
+uint packRayConeSpreadState(float coneSpread)
+{
+    const uint code = uint(clamp(coneSpread * (255.0 / 0.35), 0.0, 255.0) + 0.5);
+    return (code & 0xFFu) << RT_STATE_CONE_SPREAD_SHIFT;
+}
 
 const uint RT_HIT_OPAQUE               = 0u;
 const uint RT_HIT_WATER                = 1u;

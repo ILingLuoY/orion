@@ -117,7 +117,12 @@ void prewarmVertexStagingPool()
             mem,
             true
         );
-        g_vertexStagingPool.adopt(buf, mem, kPrewarmBytes);
+        void* mapped = nullptr;
+        if(vkMapMemory(g_device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+        {
+            mapped = nullptr;
+        }
+        g_vertexStagingPool.adopt(buf, mem, kPrewarmBytes, mapped);
         prewarmBuffers[i] = buf;
     }
 
@@ -147,7 +152,12 @@ void prewarmVertexStagingPool()
             mem,
             true
         );
-        g_vertexStagingPool.adopt(buf, mem, kSmallPrewarmBytes);
+        void* mapped = nullptr;
+        if(vkMapMemory(g_device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+        {
+            mapped = nullptr;
+        }
+        g_vertexStagingPool.adopt(buf, mem, kSmallPrewarmBytes, mapped);
         smallPrewarmBuffers[i] = buf;
     }
 
@@ -177,7 +187,12 @@ void prewarmVertexStagingPool()
             mem,
             true
         );
-        g_vertexStagingPool.adopt(buf, mem, kMediumPrewarmBytes);
+        void* mapped = nullptr;
+        if(vkMapMemory(g_device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+        {
+            mapped = nullptr;
+        }
+        g_vertexStagingPool.adopt(buf, mem, kMediumPrewarmBytes, mapped);
         mediumPrewarmBuffers[i] = buf;
     }
 
@@ -1253,7 +1268,8 @@ bool acquireSectionMemory(
     VkDeviceSize& outChunkBytes,
     uint32_t& outSlabIndex,
     uint32_t& outChunkIndex,
-    uint32_t maxChunkWasteLog2 )
+    uint32_t maxChunkWasteLog2,
+    bool allowColdSlabAlloc )
 {
     if(
         takeSectionChunkFromSlabs(
@@ -1270,6 +1286,11 @@ bool acquireSectionMemory(
     )
     {
         return true;
+    }
+
+    if(!allowColdSlabAlloc)
+    {
+        return false;
     }
 
     ++g_sectionMemoryPoolMisses;
@@ -2087,6 +2108,50 @@ static void destroySectionASImmediate(RTSectionAS& section)
     auto destroyAS =
         getDestroyAccelerationStructure();
 
+    if(section.hasDynamicRing)
+    {
+        for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+        {
+            RTSectionAS::DynamicBlasRingSlot& slot = section.dynamicRing[s];
+            if(slot.blas != VK_NULL_HANDLE && destroyAS)
+            {
+                destroyAS(g_device, slot.blas, nullptr);
+            }
+            if(slot.blasBuffer != VK_NULL_HANDLE)
+            {
+                vkDestroyBuffer(g_device, slot.blasBuffer, nullptr);
+            }
+            if(slot.blasMemory != VK_NULL_HANDLE)
+            {
+                vkFreeMemory(g_device, slot.blasMemory, nullptr);
+            }
+            rtGpuFreedRangeNote(slot.vertexAddress, section.vertexBytes, "sectionVB");
+            rtGpuFreedRangeNote(slot.blasAddress, section.blasBytes, "sectionBLAS");
+            if(slot.vertexMapped != nullptr && slot.vertexMemory != VK_NULL_HANDLE)
+            {
+                vkUnmapMemory(g_device, slot.vertexMemory);
+                slot.vertexMapped = nullptr;
+            }
+            if(slot.vertexBuffer != VK_NULL_HANDLE)
+            {
+                vkDestroyBuffer(g_device, slot.vertexBuffer, nullptr);
+            }
+            if(slot.ownsVertexMemory && slot.vertexMemory != VK_NULL_HANDLE)
+            {
+                vkFreeMemory(g_device, slot.vertexMemory, nullptr);
+                slot.vertexMemory = VK_NULL_HANDLE;
+                slot.ownsVertexMemory = false;
+            }
+            if(slot.hasSectionMemoryChunk)
+            {
+                releaseSectionMemory(slot.sectionMemorySlab, slot.sectionMemoryChunk);
+                slot.hasSectionMemoryChunk = false;
+            }
+        }
+        destroySectionOpacityMicromap(section);
+        section = {};
+        return;
+    }
 
     if(
         section.blas != VK_NULL_HANDLE &&
@@ -2199,6 +2264,21 @@ namespace
 
     bool pendingSectionDestroyHasGpuResources(const RTSectionAS& section)
     {
+        if(section.hasDynamicRing)
+        {
+            for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+            {
+                const auto& slot = section.dynamicRing[s];
+                if(slot.blas != VK_NULL_HANDLE ||
+                   slot.blasBuffer != VK_NULL_HANDLE ||
+                   slot.vertexBuffer != VK_NULL_HANDLE ||
+                   slot.ownsVertexMemory ||
+                   slot.hasSectionMemoryChunk)
+                {
+                    return true;
+                }
+            }
+        }
         return section.blas != VK_NULL_HANDLE ||
                section.blasBuffer != VK_NULL_HANDLE ||
                section.vertexBuffer != VK_NULL_HANDLE ||
@@ -2358,6 +2438,12 @@ void parkTlasScratch()
 // Host-visible multi-Section instance table, rewritten by every rebuild.
 void parkTlasInstances()
 {
+    if(g_tlasInstancesMapped != nullptr && g_tlasInstancesMemory != VK_NULL_HANDLE)
+    {
+        vkUnmapMemory(g_device, g_tlasInstancesMemory);
+        g_tlasInstancesMapped = nullptr;
+    }
+
     g_sectionRetirement->tlasInstancesBuffer = g_tlasInstancesBuffer;
     g_tlasInstancesBuffer = VK_NULL_HANDLE;
 
@@ -2448,11 +2534,8 @@ void releaseRetirementSlot(
 
     for(RTSectionAS& section : slot.sections)
     {
-        if(section.hasVertexAddressSlot && section.vertexAddressSlot != 0u)
+        auto retireSlotId = [&](uint32_t freedSlot)
         {
-            // 2026-11-15：见文件头的槽位竞态说明。回收两次 / 重复入表都留痕。
-            const uint32_t freedSlot = section.vertexAddressSlot;
-
             if(!slotLiveClear(freedSlot))
             {
                 static uint32_t sSlotDupLogCount = 0u;
@@ -2483,6 +2566,24 @@ void releaseRetirementSlot(
                         " total=" + std::to_string(sSlotDupFreeLogCount));
                 }
             }
+        };
+
+        if(section.hasDynamicRing)
+        {
+            for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+            {
+                RTSectionAS::DynamicBlasRingSlot& ringSlot = section.dynamicRing[s];
+                if(ringSlot.hasVertexAddressSlot && ringSlot.vertexAddressSlot != 0u)
+                {
+                    retireSlotId(ringSlot.vertexAddressSlot);
+                }
+                ringSlot.hasVertexAddressSlot = false;
+                ringSlot.vertexAddressSlot = 0u;
+            }
+        }
+        else if(section.hasVertexAddressSlot && section.vertexAddressSlot != 0u)
+        {
+            retireSlotId(section.vertexAddressSlot);
         }
 
         section.hasVertexAddressSlot = false;
@@ -2735,6 +2836,168 @@ bool sectionBLASRefitEnabled()
     return markerState;
 }
 
+bool sectionDynamicBlasRingEnabled()
+{
+    static const bool enabled = []()
+    {
+        const char* raw = std::getenv("ORION_DYN_BLAS_RING");
+        return raw == nullptr || raw[0] != '0';
+    }();
+    return enabled;
+}
+
+bool sectionDynamicBlasRebarEnabled()
+{
+    static const bool enabled = []()
+    {
+        const char* raw = std::getenv("ORION_DYN_BLAS_REBAR");
+        return raw != nullptr && raw[0] == '1';
+    }();
+    return enabled;
+}
+
+bool tryFindRebarDeviceLocalMemoryType(
+    VkPhysicalDevice pd,
+    uint32_t filter,
+    uint32_t& outTypeIndex)
+{
+    if(pd == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+
+    constexpr VkMemoryPropertyFlags kRebarFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkDeviceSize kMinFullRebarHeapBytes = 512ull * 1024ull * 1024ull;
+
+    for(uint32_t i = 0u; i < mp.memoryTypeCount; ++i)
+    {
+        if((filter & (1u << i)) == 0u)
+        {
+            continue;
+        }
+        if((mp.memoryTypes[i].propertyFlags & kRebarFlags) != kRebarFlags)
+        {
+            continue;
+        }
+        const uint32_t heapIndex = mp.memoryTypes[i].heapIndex;
+        if(heapIndex >= mp.memoryHeapCount)
+        {
+            continue;
+        }
+        if(mp.memoryHeaps[heapIndex].size < kMinFullRebarHeapBytes)
+        {
+            continue;
+        }
+        outTypeIndex = i;
+        return true;
+    }
+
+    return false;
+}
+
+void writeDynamicRingVerticesDirect(
+    RTSectionAS& section,
+    RTSectionAS::DynamicBlasRingSlot& slot,
+    std::span<const Vertex> vertices,
+    std::span<const float> vertexMotion,
+    bool fullTailPad)
+{
+    if(slot.vertexMapped == nullptr)
+    {
+        return;
+    }
+
+    uint8_t* const dst = static_cast<uint8_t*>(slot.vertexMapped);
+    const VkDeviceSize vertexOnlyBytes =
+        static_cast<VkDeviceSize>(vertices.size()) *
+        static_cast<VkDeviceSize>(section.vertexStride);
+
+    if(!vertices.empty())
+    {
+        std::memcpy(
+            dst,
+            vertices.data(),
+            static_cast<size_t>(vertexOnlyBytes));
+    }
+
+    const VkDeviceSize allocatedVertexRegionBytes =
+        (section.vertexMotionFloats != 0u)
+            ? section.vertexMotionOffset
+            : section.vertexBytes;
+
+    if(!section.packedSectionVertices &&
+       allocatedVertexRegionBytes > vertexOnlyBytes &&
+       !vertices.empty())
+    {
+        const size_t maxPadVerts =
+            static_cast<size_t>(allocatedVertexRegionBytes / sizeof(Vertex));
+        size_t padEndVerts =
+            (fullTailPad || !slot.everBuilt)
+                ? static_cast<size_t>(section.capacityTriangleCount) * 3u
+                : std::max(
+                      vertices.size(),
+                      static_cast<size_t>(slot.lastActiveTriangleCount) * 3u);
+        if(padEndVerts > maxPadVerts)
+        {
+            padEndVerts = maxPadVerts;
+        }
+
+        if(padEndVerts > vertices.size())
+        {
+            Vertex deg{};
+            deg.x = vertices[0].x;
+            deg.y = vertices[0].y;
+            deg.z = vertices[0].z;
+            Vertex* const padDst = reinterpret_cast<Vertex*>(dst) + vertices.size();
+            const size_t padCount = padEndVerts - vertices.size();
+            for(size_t padIdx = 0u; padIdx < padCount; ++padIdx)
+            {
+                padDst[padIdx] = deg;
+            }
+        }
+    }
+
+    const VkDeviceSize motionTailBytes =
+        section.vertexBytes - allocatedVertexRegionBytes;
+    if(motionTailBytes > 0u)
+    {
+        uint8_t* const tail =
+            dst + static_cast<size_t>(allocatedVertexRegionBytes);
+        const size_t copyBytes = std::min(
+            static_cast<size_t>(motionTailBytes),
+            vertexMotion.size() * sizeof(float));
+        if(copyBytes > 0u)
+        {
+            std::memcpy(tail, vertexMotion.data(), copyBytes);
+        }
+        const size_t activeMotionBytes =
+            std::min(
+                static_cast<size_t>(motionTailBytes),
+                vertices.size() * 3u * sizeof(float));
+        const size_t zeroEndBytes =
+            (fullTailPad || !slot.everBuilt)
+                ? static_cast<size_t>(motionTailBytes)
+                : std::max(
+                      activeMotionBytes,
+                      std::min(
+                          static_cast<size_t>(motionTailBytes),
+                          static_cast<size_t>(slot.lastActiveTriangleCount) *
+                              9u * sizeof(float)));
+        if(zeroEndBytes > copyBytes)
+        {
+            std::memset(tail + copyBytes, 0, zeroEndBytes - copyBytes);
+        }
+    }
+
+    slot.lastActiveTriangleCount = static_cast<uint32_t>(vertices.size() / 3u);
+}
+
 // 2026-10-29 诊断闸门（ORION_INDEXED_TERRAIN=0 关掉索引化布局）。
 //
 // 与上面那句"必须同时重编 4 个 SPV"不冲突：着色器侧**两种布局都编在同一份
@@ -2918,6 +3181,11 @@ bool sectionUsesIndexedGeometry(
     uint64_t sectionKey,
     size_t vertexCount)
 {
+    if((sectionKey & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y)
+    {
+        return false;
+    }
+
     return SECTION_INDEXED_TERRAIN_ENABLED &&
         sectionIndexedTerrainEnvEnabled() &&
         (sectionKey & ~SPATIAL_SECTION_KEY_MASK) == SECTION_AS_CLASS_OPAQUE &&
@@ -3021,32 +3289,71 @@ VkDeviceSize createSectionBLAS(
     section.packedSectionVertices =
         sectionVertexStride == static_cast<uint32_t>(sizeof(SectionVertex));
 
-    section.triangleCount =
+    const uint32_t actualTriangleCount =
         indexedGeometry
             ? static_cast<uint32_t>((vertices.size() / 4u) * 2u)
-            : static_cast<uint32_t>(vertices.size() / 3);
+            : static_cast<uint32_t>(vertices.size() / 3u);
 
-    section.vertexBytes =
-        static_cast<VkDeviceSize>(
-            vertices.size()
-        ) *
-        static_cast<VkDeviceSize>(sectionVertexStride);
+    const bool dynamicBucketed =
+        allowUpdate &&
+        !opaqueGeometry &&
+        !ommInput &&
+        !indexedGeometry &&
+        isDynamicBlasClass(sectionKey);
 
-    if(!vertexMotion.empty())
+    if(dynamicBucketed)
     {
-        section.vertexMotionOffset =
-            section.vertexBytes;
+        const uint32_t bucketTris =
+            nextDynamicTriangleBucketForClass(sectionKey, actualTriangleCount);
+        const size_t bucketVerts = static_cast<size_t>(bucketTris) * 3u;
+        section.triangleCount = bucketTris;
+        section.capacityTriangleCount = bucketTris;
+        section.activeTriangleCount = actualTriangleCount;
+        section.refitGeneration = 0u;
+        section.preferFastBuild = true;
+        section.vertexBytes =
+            static_cast<VkDeviceSize>(bucketVerts) *
+            static_cast<VkDeviceSize>(sectionVertexStride);
 
-        section.vertexMotionFloats =
-            static_cast<uint32_t>(
-                vertices.size() * 3u
-            );
+        if(!vertexMotion.empty())
+        {
+            section.vertexMotionOffset = section.vertexBytes;
+            section.vertexMotionFloats =
+                static_cast<uint32_t>(bucketVerts * 3u);
+            section.vertexBytes +=
+                static_cast<VkDeviceSize>(section.vertexMotionFloats) *
+                sizeof(float);
+        }
+    }
+    else
+    {
+        section.triangleCount = actualTriangleCount;
+        section.capacityTriangleCount = actualTriangleCount;
+        section.activeTriangleCount = actualTriangleCount;
+        section.preferFastBuild = false;
 
-        section.vertexBytes +=
+        section.vertexBytes =
             static_cast<VkDeviceSize>(
-                section.vertexMotionFloats
+                vertices.size()
             ) *
-            sizeof(float);
+            static_cast<VkDeviceSize>(sectionVertexStride);
+
+        if(!vertexMotion.empty())
+        {
+            section.vertexMotionOffset =
+                section.vertexBytes;
+
+            section.vertexMotionFloats =
+                static_cast<uint32_t>(
+                    vertices.size() * 3u
+                );
+
+            section.vertexBytes +=
+                static_cast<VkDeviceSize>(
+                    section.vertexMotionFloats
+                ) *
+                sizeof(float);
+        }
     }
 
     if(!opaqueGeometry && ommInput)
@@ -3183,7 +3490,9 @@ VkDeviceSize createSectionBLAS(
         getCmdCopyAccelerationStructure() != nullptr;
 
     buildInfo.flags =
-        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+        (section.preferFastBuild
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) |
         (section.hasOpacityMicromap
             ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DISABLE_OPACITY_MICROMAPS_EXT
             : 0) |
@@ -3299,6 +3608,230 @@ VkDeviceSize createSectionBLAS(
             blasRequirements.alignment,
             1
         );
+
+    if(dynamicBucketed && sectionDynamicBlasRingEnabled())
+    {
+        section.hasDynamicRing = true;
+        section.activeDynamicSlot = 0u;
+        section.refitSrcDynamicSlot = 0u;
+        section.compactCapable = false;
+        section.blasCompacted = false;
+        section.blasMemory = VK_NULL_HANDLE;
+
+        const uint32_t sharedMemoryTypeIndex = findMemoryType(
+            g_physicalDevice,
+            commonMemoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const uint32_t blasOnlyMemoryTypeIndex = findMemoryType(
+            g_physicalDevice,
+            blasRequirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        uint32_t rebarVertexMemoryTypeIndex = 0u;
+        const bool canTryRebar =
+            sectionDynamicBlasRebarEnabled() &&
+            vertexRequirements.size <= 16ull * 1024ull * 1024ull &&
+            tryFindRebarDeviceLocalMemoryType(
+                g_physicalDevice,
+                vertexRequirements.memoryTypeBits,
+                rebarVertexMemoryTypeIndex);
+
+        const VkDeviceSize sharedBlasOffset =
+            ((vertexRequirements.size + blasAlignment - 1u) / blasAlignment) *
+            blasAlignment;
+        const VkDeviceSize sharedTotalBytes =
+            sharedBlasOffset + blasRequirements.size;
+
+        bool usedRebarAny = false;
+        for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+        {
+            RTSectionAS::DynamicBlasRingSlot& ringSlot = section.dynamicRing[s];
+            ringSlot = {};
+            ringSlot.lastActiveTriangleCount = section.capacityTriangleCount;
+
+            if(s == 0u)
+            {
+                ringSlot.vertexBuffer = section.vertexBuffer;
+                ringSlot.blasBuffer = section.blasBuffer;
+                section.vertexBuffer = VK_NULL_HANDLE;
+                section.blasBuffer = VK_NULL_HANDLE;
+            }
+            else
+            {
+                check(
+                    vkCreateBuffer(
+                        g_device,
+                        &vertexBufferInfo,
+                        nullptr,
+                        &ringSlot.vertexBuffer),
+                    "create Dynamic ring vertex buffer failed");
+                check(
+                    vkCreateBuffer(
+                        g_device,
+                        &blasBufferInfo,
+                        nullptr,
+                        &ringSlot.blasBuffer),
+                    "create Dynamic ring BLAS buffer failed");
+            }
+
+            bool boundViaRebar = false;
+            if(canTryRebar)
+            {
+                VkMemoryAllocateFlagsInfo allocFlags{
+                    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
+                };
+                allocFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+                VkMemoryAllocateInfo allocInfo{
+                    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+                };
+                allocInfo.pNext = &allocFlags;
+                allocInfo.allocationSize = vertexRequirements.size;
+                allocInfo.memoryTypeIndex = rebarVertexMemoryTypeIndex;
+
+                if(vkAllocateMemory(
+                       g_device,
+                       &allocInfo,
+                       nullptr,
+                       &ringSlot.vertexMemory) == VK_SUCCESS)
+                {
+                    if(vkBindBufferMemory(
+                           g_device,
+                           ringSlot.vertexBuffer,
+                           ringSlot.vertexMemory,
+                           0u) == VK_SUCCESS &&
+                       vkMapMemory(
+                           g_device,
+                           ringSlot.vertexMemory,
+                           0u,
+                           VK_WHOLE_SIZE,
+                           0u,
+                           &ringSlot.vertexMapped) == VK_SUCCESS)
+                    {
+                        ringSlot.ownsVertexMemory = true;
+
+                        VkDeviceMemory blasMem = VK_NULL_HANDLE;
+                        VkDeviceSize blasChunkBase = 0u;
+                        if(!acquireSectionMemory(
+                               blasRequirements.size,
+                               blasAlignment,
+                               blasOnlyMemoryTypeIndex,
+                               blasMem,
+                               blasChunkBase,
+                               ringSlot.sectionMemoryChunkBytes,
+                               ringSlot.sectionMemorySlab,
+                               ringSlot.sectionMemoryChunk,
+                               sectionPoolChunkWasteLog2()))
+                        {
+                            throw SectionMemoryUnavailableError(
+                                "acquire Dynamic ring BLAS memory chunk failed");
+                        }
+                        ringSlot.hasSectionMemoryChunk = true;
+
+                        check(
+                            vkBindBufferMemory(
+                                g_device,
+                                ringSlot.blasBuffer,
+                                blasMem,
+                                blasChunkBase),
+                            "bind Dynamic ring BLAS buffer memory failed");
+                        boundViaRebar = true;
+                        usedRebarAny = true;
+                    }
+                    else
+                    {
+                        vkFreeMemory(g_device, ringSlot.vertexMemory, nullptr);
+                        ringSlot.vertexMemory = VK_NULL_HANDLE;
+                        ringSlot.vertexMapped = nullptr;
+                        ringSlot.ownsVertexMemory = false;
+                    }
+                }
+            }
+
+            if(!boundViaRebar)
+            {
+                VkDeviceSize chunkBase = 0u;
+                if(!acquireSectionMemory(
+                       sharedTotalBytes,
+                       std::max(vertexRequirements.alignment, blasAlignment),
+                       sharedMemoryTypeIndex,
+                       ringSlot.vertexMemory,
+                       chunkBase,
+                       ringSlot.sectionMemoryChunkBytes,
+                       ringSlot.sectionMemorySlab,
+                       ringSlot.sectionMemoryChunk,
+                       sectionPoolChunkWasteLog2()))
+                {
+                    throw SectionMemoryUnavailableError(
+                        "acquire Dynamic ring shared memory chunk failed");
+                }
+                ringSlot.hasSectionMemoryChunk = true;
+
+                check(
+                    vkBindBufferMemory(
+                        g_device,
+                        ringSlot.vertexBuffer,
+                        ringSlot.vertexMemory,
+                        chunkBase),
+                    "bind Dynamic ring shared vertex buffer memory failed");
+                check(
+                    vkBindBufferMemory(
+                        g_device,
+                        ringSlot.blasBuffer,
+                        ringSlot.vertexMemory,
+                        chunkBase + sharedBlasOffset),
+                    "bind Dynamic ring shared BLAS buffer memory failed");
+            }
+
+            ringSlot.vertexAddress = getBufferDeviceAddress(
+                g_device,
+                ringSlot.vertexBuffer);
+
+            VkAccelerationStructureCreateInfoKHR createInfo{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
+            };
+            createInfo.buffer = ringSlot.blasBuffer;
+            createInfo.offset = 0;
+            createInfo.size = sizesInfo.accelerationStructureSize;
+            createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+
+            check(
+                createAS(
+                    g_device,
+                    &createInfo,
+                    nullptr,
+                    &ringSlot.blas),
+                "create Dynamic ring BLAS failed");
+
+            VkAccelerationStructureDeviceAddressInfoKHR addressInfo{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR
+            };
+            addressInfo.accelerationStructure = ringSlot.blas;
+            ringSlot.blasAddress = getASAddress(g_device, &addressInfo);
+        }
+
+        g_sectionBuildMemMs += sectionBuildPhaseLap();
+        syncSectionActiveDynamicSlot(section);
+
+        section.buildScratchSize = sizesInfo.buildScratchSize;
+        section.refitCapable = refitCapable;
+        section.updateScratchSize = refitCapable ? sizesInfo.updateScratchSize : 0u;
+
+        static bool s_loggedDynamicRingInit = false;
+        if(!s_loggedDynamicRingInit)
+        {
+            s_loggedDynamicRingInit = true;
+            RTLog(
+                "[DYN BLAS RING] active slots=" +
+                std::to_string(DYNAMIC_BLAS_RING_SLOTS) +
+                " rebar=" + std::string(usedRebarAny ? "1" : "0") +
+                " key=" + std::to_string(sectionKey) +
+                " vtxBytes=" + std::to_string(section.vertexBytes) +
+                " blasBytes=" + std::to_string(section.blasBytes));
+        }
+
+        return std::max(section.buildScratchSize, section.updateScratchSize);
+    }
 
     const bool useSeparateBlasChunk =
         compactCapable &&
@@ -3563,6 +4096,7 @@ void recordSectionBLASBuild(
 {
     const bool updateMode = section.pendingRefit;
     section.pendingRefit = false;
+    section.pendingInPlaceRebuild = false;
 
     VkAccelerationStructureGeometryTrianglesDataKHR triangles{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
@@ -3592,6 +4126,25 @@ void recordSectionBLASBuild(
         triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
     }
 
+
+    VkAccelerationStructureKHR srcBlas = VK_NULL_HANDLE;
+    VkAccelerationStructureKHR dstBlas = section.blas;
+    bool effectiveUpdateMode = updateMode;
+
+    if(section.hasDynamicRing)
+    {
+        RTSectionAS::DynamicBlasRingSlot& dstSlot =
+            section.dynamicRing[section.activeDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
+        const RTSectionAS::DynamicBlasRingSlot& srcSlot =
+            section.dynamicRing[section.refitSrcDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
+        const bool canUpdateFromPrev =
+            updateMode && srcSlot.everBuilt && srcSlot.blas != VK_NULL_HANDLE;
+        triangles.vertexData.deviceAddress = dstSlot.vertexAddress;
+        effectiveUpdateMode = canUpdateFromPrev;
+        srcBlas = canUpdateFromPrev ? srcSlot.blas : VK_NULL_HANDLE;
+        dstBlas = dstSlot.blas;
+        dstSlot.everBuilt = true;
+    }
 
     VkAccelerationStructureGeometryKHR geometry{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
@@ -3634,7 +4187,9 @@ void recordSectionBLASBuild(
         VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
     buildInfo.flags =
-        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+        (section.preferFastBuild
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) |
         (section.hasOpacityMicromap
             ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DISABLE_OPACITY_MICROMAPS_EXT
             : 0) |
@@ -3646,17 +4201,13 @@ void recordSectionBLASBuild(
             : 0);
 
     buildInfo.mode =
-        updateMode
+        effectiveUpdateMode
             ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
             : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 
-    buildInfo.srcAccelerationStructure =
-        updateMode
-            ? section.blas
-            : VK_NULL_HANDLE;
+    buildInfo.srcAccelerationStructure = srcBlas;
 
-    buildInfo.dstAccelerationStructure =
-        section.blas;
+    buildInfo.dstAccelerationStructure = dstBlas;
 
     buildInfo.geometryCount = 1;
     buildInfo.pGeometries = &geometry;
@@ -3834,12 +4385,35 @@ void recordSectionBLASBuildWave(
         RTSectionAS& section = *waveSections[i];
         const bool updateMode = section.pendingRefit;
         section.pendingRefit = false;
+        section.pendingInPlaceRebuild = false;
 
         VkAccelerationStructureGeometryTrianglesDataKHR triangles{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
         };
         triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-        triangles.vertexData.deviceAddress = section.vertexAddress;
+        bool effectiveUpdateMode = updateMode;
+        VkAccelerationStructureKHR srcBlas =
+            updateMode ? section.blas : VK_NULL_HANDLE;
+        VkAccelerationStructureKHR dstBlas = section.blas;
+
+        if(section.hasDynamicRing)
+        {
+            RTSectionAS::DynamicBlasRingSlot& dstSlot =
+                section.dynamicRing[section.activeDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
+            const RTSectionAS::DynamicBlasRingSlot& srcSlot =
+                section.dynamicRing[section.refitSrcDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
+            const bool canUpdateFromPrev =
+                updateMode && srcSlot.everBuilt && srcSlot.blas != VK_NULL_HANDLE;
+            triangles.vertexData.deviceAddress = dstSlot.vertexAddress;
+            effectiveUpdateMode = canUpdateFromPrev;
+            srcBlas = canUpdateFromPrev ? srcSlot.blas : VK_NULL_HANDLE;
+            dstBlas = dstSlot.blas;
+            dstSlot.everBuilt = true;
+        }
+        else
+        {
+            triangles.vertexData.deviceAddress = section.vertexAddress;
+        }
         triangles.vertexStride = static_cast<VkDeviceSize>(section.vertexStride);
 
         if(section.indexedGeometry)
@@ -3883,7 +4457,9 @@ void recordSectionBLASBuildWave(
         };
         buildInfos[i].type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         buildInfos[i].flags =
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+            (section.preferFastBuild
+                ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+                : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) |
             (section.hasOpacityMicromap
                 ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DISABLE_OPACITY_MICROMAPS_EXT
                 : 0) |
@@ -3894,14 +4470,11 @@ void recordSectionBLASBuildWave(
                 ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
                 : 0);
         buildInfos[i].mode =
-            updateMode
+            effectiveUpdateMode
                 ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
                 : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-        buildInfos[i].srcAccelerationStructure =
-            updateMode
-                ? section.blas
-                : VK_NULL_HANDLE;
-        buildInfos[i].dstAccelerationStructure = section.blas;
+        buildInfos[i].srcAccelerationStructure = srcBlas;
+        buildInfos[i].dstAccelerationStructure = dstBlas;
         buildInfos[i].geometryCount = 1u;
         buildInfos[i].pGeometries = &geometries[i];
         buildInfos[i].scratchData.deviceAddress =
@@ -4517,37 +5090,29 @@ void writeSectionVertexAddressSlot(
 //   "允许视距外缺失"的口径），下一次退役环 drain 回收槽位后自然恢复。
 //   vertexAddress == 0 仍然 throw：那是真正的不变量破坏（顶点缓冲缺失），
 //   历史上从未触发，不该被静默吞掉。
-bool ensureSectionVertexAddressSlot(
-    RTSectionAS& section
-)
+static bool allocateAndWriteSectionVertexAddressSlot(
+    uint64_t sectionKey,
+    VkDeviceAddress vertexAddress,
+    VkDeviceSize vertexMotionOffset,
+    uint32_t vertexStride,
+    bool indexedGeometry,
+    uint32_t& outSlot)
 {
-    if(section.hasVertexAddressSlot)
-    {
-        return true;
-    }
-
-
-    if(section.vertexAddress == 0)
+    if(g_sectionVertexAddressMapped == nullptr || vertexAddress == 0)
     {
         throw std::runtime_error(
-            "Section vertex address table contains an invalid entry"
-        );
+            "Section vertex address table contains an invalid entry");
     }
 
-
+    uint32_t allocatedSlot = 0u;
     if(!g_sectionVertexAddressFreeSlots.empty())
     {
-        section.vertexAddressSlot =
-            g_sectionVertexAddressFreeSlots.back();
-
+        allocatedSlot = g_sectionVertexAddressFreeSlots.back();
         g_sectionVertexAddressFreeSlots.pop_back();
     }
     else
     {
-        if(
-            g_sectionVertexAddressNextSlot >=
-            SECTION_VERTEX_ADDRESS_SLOT_LIMIT
-        )
+        if(g_sectionVertexAddressNextSlot >= SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
         {
             static uint64_t exhaustedEvents = 0u;
             ++exhaustedEvents;
@@ -4566,15 +5131,10 @@ bool ensureSectionVertexAddressSlot(
             return false;
         }
 
-        section.vertexAddressSlot =
-            g_sectionVertexAddressNextSlot++;
+        allocatedSlot = g_sectionVertexAddressNextSlot++;
     }
 
-
-    // 2026-11-15：分配后立刻校验"该槽当前没有活着的持有者"。
-    // 命中说明空闲表被污染（同一槽被回收两次），两个活段共用一张顶点表项 ⇒
-    // 其中一个段着色会读到别人的顶点数据（视觉上就是一块洞）。留痕并换新槽。
-    if(slotLiveSet(section.vertexAddressSlot))
+    if(slotLiveSet(allocatedSlot))
     {
         static uint32_t sCollisionLogCount = 0u;
 
@@ -4582,29 +5142,95 @@ bool ensureSectionVertexAddressSlot(
         {
             RTLog(
                 "[SLOT COLLISION] slot=" +
-                std::to_string(section.vertexAddressSlot) +
-                " sectionKey=" + std::to_string(section.sectionKey) +
+                std::to_string(allocatedSlot) +
+                " sectionKey=" + std::to_string(sectionKey) +
                 " total=" + std::to_string(sCollisionLogCount) +
                 " action=freshSlot");
         }
 
-        if(g_sectionVertexAddressNextSlot <
-           SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+        if(g_sectionVertexAddressNextSlot < SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
         {
-            section.vertexAddressSlot =
-                g_sectionVertexAddressNextSlot++;
-
-            slotLiveSet(section.vertexAddressSlot);
+            allocatedSlot = g_sectionVertexAddressNextSlot++;
+            slotLiveSet(allocatedSlot);
         }
     }
 
-    section.hasVertexAddressSlot =
-        true;
+    if(allocatedSlot >= SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+    {
+        throw std::runtime_error("Section vertex address slot write rejected");
+    }
 
-    writeSectionVertexAddressSlot(
-        section
-    );
+    GPUSectionVertexAddress entry{};
+    entry.addressLo = static_cast<uint32_t>(vertexAddress & 0xFFFFFFFFull);
+    entry.addressHi = static_cast<uint32_t>(vertexAddress >> 32);
+    entry.motionOffset = static_cast<uint32_t>(vertexMotionOffset);
+    entry.vertexStride = indexedGeometry ? (vertexStride | 1u) : vertexStride;
 
+    static_cast<GPUSectionVertexAddress*>(
+        g_sectionVertexAddressMapped)[allocatedSlot] = entry;
+
+    if(allocatedSlot < s_sectionVertexAddressDirtyMin)
+    {
+        s_sectionVertexAddressDirtyMin = allocatedSlot;
+    }
+    if(allocatedSlot + 1u > s_sectionVertexAddressDirtyMax)
+    {
+        s_sectionVertexAddressDirtyMax = allocatedSlot + 1u;
+    }
+
+    outSlot = allocatedSlot;
+    return true;
+}
+
+bool ensureSectionVertexAddressSlot(
+    RTSectionAS& section
+)
+{
+    if(section.hasDynamicRing)
+    {
+        for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+        {
+            RTSectionAS::DynamicBlasRingSlot& ringSlot = section.dynamicRing[s];
+            if(!ringSlot.hasVertexAddressSlot)
+            {
+                uint32_t slotId = 0u;
+                if(!allocateAndWriteSectionVertexAddressSlot(
+                       section.sectionKey,
+                       ringSlot.vertexAddress,
+                       section.vertexMotionOffset,
+                       section.vertexStride,
+                       section.indexedGeometry,
+                       slotId))
+                {
+                    return false;
+                }
+                ringSlot.vertexAddressSlot = slotId;
+                ringSlot.hasVertexAddressSlot = true;
+            }
+        }
+        syncSectionActiveDynamicSlot(section);
+        return true;
+    }
+
+    if(section.hasVertexAddressSlot)
+    {
+        return true;
+    }
+
+    uint32_t slotId = 0u;
+    if(!allocateAndWriteSectionVertexAddressSlot(
+           section.sectionKey,
+           section.vertexAddress,
+           section.vertexMotionOffset,
+           section.vertexStride,
+           section.indexedGeometry,
+           slotId))
+    {
+        return false;
+    }
+
+    section.vertexAddressSlot = slotId;
+    section.hasVertexAddressSlot = true;
     return true;
 }
 
@@ -4710,27 +5336,47 @@ void writeSectionRoleSlot(const RTSectionAS& section)
     }
 
     const uint32_t role = sectionRoleOf(section);
-    uint32_t& shadow = sRoleShadow[section.vertexAddressSlot];
 
-    if(shadow == role)
+    auto writeOneRole = [&](uint32_t slotId)
     {
+        if(slotId >= SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+        {
+            return;
+        }
+
+        uint32_t& shadow = sRoleShadow[slotId];
+        if(shadow == role)
+        {
+            return;
+        }
+
+        shadow = role;
+        static_cast<uint32_t*>(g_sectionRoleMapped)[slotId] = role;
+
+        if(slotId < s_sectionRoleDirtyMin)
+        {
+            s_sectionRoleDirtyMin = slotId;
+        }
+        if(slotId + 1u > s_sectionRoleDirtyMax)
+        {
+            s_sectionRoleDirtyMax = slotId + 1u;
+        }
+    };
+
+    if(section.hasDynamicRing)
+    {
+        for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+        {
+            const auto& ringSlot = section.dynamicRing[s];
+            if(ringSlot.hasVertexAddressSlot)
+            {
+                writeOneRole(ringSlot.vertexAddressSlot);
+            }
+        }
         return;
     }
 
-    shadow = role;
-
-    static_cast<uint32_t*>(
-        g_sectionRoleMapped
-    )[section.vertexAddressSlot] = role;
-
-    if(section.vertexAddressSlot < s_sectionRoleDirtyMin)
-    {
-        s_sectionRoleDirtyMin = section.vertexAddressSlot;
-    }
-    if(section.vertexAddressSlot + 1u > s_sectionRoleDirtyMax)
-    {
-        s_sectionRoleDirtyMax = section.vertexAddressSlot + 1u;
-    }
+    writeOneRole(section.vertexAddressSlot);
 }
 
 void recordSectionTablesSync(VkCommandBuffer cmd)
@@ -4850,7 +5496,7 @@ void recordSectionTablesSync(VkCommandBuffer cmd)
 namespace
 {
     constexpr uint32_t kBlasCompactPoolSize = 256u;
-    constexpr uint32_t kMaxBlasCompactionsPerFrame = 6u;
+    constexpr uint32_t kMaxBlasCompactionsPerFrame = 3u;
 
     struct PendingBlasCompactQuery
     {
@@ -4980,10 +5626,17 @@ bool recordPendingBlasCompactions(
     {
         return false;
     }
+    if(!heavyBuildFrame &&
+       s_pendingBlasCompactions.size() < 48u &&
+       (g_perfL10FrameSerial & 7u) != 0u)
+    {
+        return false;
+    }
 
     std::vector<PendingBlasCompactQuery> remaining;
     remaining.reserve(s_pendingBlasCompactions.size());
     uint32_t compactedThisFrame = 0u;
+    bool coldSlabUsedThisFrame = false;
 
     const auto compactStart = std::chrono::steady_clock::now();
 
@@ -4994,7 +5647,7 @@ bool recordPendingBlasCompactions(
             compactedThisFrame >= 1u &&
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - compactStart
-            ).count() >= 0.8;
+            ).count() >= 0.45;
         if(g_perfL10FrameSerial < entry.buildFrameSerial + 2u ||
            compactedThisFrame >= kMaxBlasCompactionsPerFrame ||
            budgetExceeded)
@@ -5075,7 +5728,9 @@ bool recordPendingBlasCompactions(
         VkDeviceSize newChunkBytes = 0u;
         uint32_t newSlab = 0u;
         uint32_t newChunk = 0u;
-        if(!acquireSectionMemory(
+        const bool allowColdAlloc = !heavyBuildFrame && !coldSlabUsedThisFrame;
+        const uint64_t poolMissesBefore = g_sectionMemoryPoolMisses;
+        const bool acquiredCompactMem = acquireSectionMemory(
                 memReq.size,
                 std::max<VkDeviceSize>(memReq.alignment, 256u),
                 memType,
@@ -5084,7 +5739,13 @@ bool recordPendingBlasCompactions(
                 newChunkBytes,
                 newSlab,
                 newChunk,
-                sectionPoolChunkWasteLog2()))
+                sectionPoolChunkWasteLog2(),
+                allowColdAlloc);
+        if(g_sectionMemoryPoolMisses != poolMissesBefore)
+        {
+            coldSlabUsedThisFrame = true;
+        }
+        if(!acquiredCompactMem)
         {
             vkDestroyBuffer(g_device, newBuf, nullptr);
             continue;
@@ -5135,7 +5796,7 @@ bool recordPendingBlasCompactions(
         oldBlasOnly.blasMemoryChunk = sec.blasMemoryChunk;
         oldBlasOnly.blasMemoryChunkBytes = sec.blasMemoryChunkBytes;
         oldBlasOnly.hasBlasMemoryChunk = sec.hasBlasMemoryChunk;
-        destroySectionAS(oldBlasOnly);
+        retireSectionAS(oldBlasOnly);
 
         const VkDeviceAddress oldAddr = sec.blasAddress;
         sec.blas = newAs;
@@ -5146,6 +5807,10 @@ bool recordPendingBlasCompactions(
         sec.blasMemoryChunk = newChunk;
         sec.blasMemoryChunkBytes = newChunkBytes;
         sec.hasBlasMemoryChunk = true;
+        if(!isDynamicSpatialKey(entry.sectionKey))
+        {
+            ++g_terrainBlasMutationSerial;
+        }
 
         outRemaps.push_back(BlasCompactedAddressRemap{oldAddr, newAddr});
         ++compactedThisFrame;

@@ -338,6 +338,12 @@ void storeGlassAlphaBlendDeferred(
 #ifndef ORION_GLASS_RADIANCE_DOMINANCE_FIX
 #define ORION_GLASS_RADIANCE_DOMINANCE_FIX 1
 #endif
+#ifndef ORION_GLASS_PANE_EXIT_FIX
+#define ORION_GLASS_PANE_EXIT_FIX 1
+#endif
+#ifndef ORION_GLASS_FRESNEL_DOMINANCE
+#define ORION_GLASS_FRESNEL_DOMINANCE 1
+#endif
 #ifndef ORION_GLASS_FAR_NOISE_FIX
 #define ORION_GLASS_FAR_NOISE_FIX 1
 #endif
@@ -346,9 +352,17 @@ void storeGlassAlphaBlendDeferred(
 #endif
 #ifndef VPT_GLASS_MAX_INTERFACES
 // 一条视线最多跨过几个玻璃界面。1 块玻璃 = 2 个界面（进入 + 离开），
-// 8 允许"眼睛 -> 玻璃板×n -> 接收面"的叠放（真实遍历下 1 块板必付 2 个界面，
-// 旧位移档因为起点越过出射面只算 1 个）。
-#define VPT_GLASS_MAX_INTERFACES 8
+// 12 允许"眼睛 -> 多层堆叠玻璃建筑 -> 接收面"的叠放。
+#define VPT_GLASS_MAX_INTERFACES 12
+#endif
+#ifndef ORION_GLASS_CAUSTICA_VOLUME
+#define ORION_GLASS_CAUSTICA_VOLUME 1
+#endif
+#ifndef ORION_GLASS_CLUSTER_BLACK_FIX
+#define ORION_GLASS_CLUSTER_BLACK_FIX 1
+#endif
+#ifndef ORION_GLASS_RECEIVER_SKY_GI
+#define ORION_GLASS_RECEIVER_SKY_GI 1
 #endif
 #ifndef VPT_GLASS_BOUNDARY_TINT_EACH_FACE
 // 染色乘几次。一条视线穿过一块玻璃会跨 **2 个界面**（进入 + 离开）。
@@ -476,7 +490,10 @@ vec3 tracePrimaryDielectricGlassRadiance(
         glassDielectricFresnel(entryCosine, 1.0, entryIor);
     const float entryFresnel =
         clamp(entryFresnelRaw, 0.0, VPT_GLASS_MAX_FRESNEL);
-    const vec3 surfaceTint = clamp(glassTint, vec3(0.0), vec3(1.0));
+    const vec3 surfaceTint = computeGlassBlockTransmission(
+        glassTint,
+        1.0,
+        transparentProfile);
 
     vec3 slabReflection;
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT && ORION_GLASS_REMIX_PSTR_GUIDES
@@ -621,12 +638,13 @@ vec3 tracePrimaryDielectricGlassRadiance(
 
     const int baseGlassInterfaces =
         (glassCamDist < 24.0)
-            ? 4
-            : ((glassCamDist < 64.0) ? 3 : 2);
+            ? 12
+            : ((glassCamDist < 64.0) ? 8 : 6);
     const int effectiveGlassMaxInterfaces =
         (cam.frameCount != 0xFFFFFFFFu)
             ? min(VPT_GLASS_MAX_INTERFACES, baseGlassInterfaces)
             : 0;
+    int internalGlassSkips = 0;
 
     for(int slabStep = 0; slabStep < effectiveGlassMaxInterfaces; ++slabStep)
     {
@@ -785,18 +803,24 @@ vec3 tracePrimaryDielectricGlassRadiance(
 
         hit.hitDistance = 1.0;
         hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
-        hit.state = makeTraceState(RT_PURPOSE_FULL) | RT_STATE_GI_NO_POM_BIT;
+        hit.state = makeTraceState(RT_PURPOSE_FULL) |
+            RT_STATE_GI_NO_POM_BIT |
+            RT_STATE_EXACT_RECEIVER_BIT;
         if(glassCamDist >= 32.0)
         {
             hit.state |= RT_STATE_GI_SKIP_CLOUDS_BIT;
         }
 
 #if ORION_GLASS_REMIX_PSTR_GUIDES && !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
-        const uint stepCullMask = nextStepSkipGlass ? 0x04u : 0xcfu;
+        const uint stepCullMask = nextStepSkipGlass ? 0x04u : 0xcdu;
+#if ORION_GLASS_CLUSTER_BLACK_FIX
+        const float stepTmin = 0.0005;
+#else
         const float stepTmin = nextStepSkipGlass ? 0.0005 : (insideGlass ? 0.002 : 0.004);
+#endif
         nextStepSkipGlass = false;
 #else
-        const uint stepCullMask = 0xcfu;
+        const uint stepCullMask = 0xcdu;
         const float stepTmin = 0.01;
 #endif
 
@@ -851,6 +875,13 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 // 共面跳过也只推 ε：0.03 的推进足以跳过一块 0.125 厚的玻璃板。
                 travelOrigin = hitPosition + travelDirection * 0.002;
                 accumulatedGlassOpticalDist += 0.002;
+#if ORION_GLASS_CAUSTICA_VOLUME
+                if(internalGlassSkips < 6)
+                {
+                    ++internalGlassSkips;
+                    --slabStep;
+                }
+#endif
 #else
                 travelOrigin = hitPosition + travelDirection * 0.03;
 #endif
@@ -870,6 +901,146 @@ vec3 tracePrimaryDielectricGlassRadiance(
             const float interfaceCosine =
                 clamp(dot(-travelDirection, faceNormal), 1.0e-4, 1.0);
 
+#if ORION_GLASS_CLUSTER_BLACK_FIX
+            if(insideGlass)
+            {
+                const ivec3 inVoxelCoord =
+                    ivec3(floor(hitPosition + faceNormal * 0.05));
+                const ivec3 outVoxelCoord =
+                    ivec3(floor(hitPosition - faceNormal * 0.05));
+                const bool crossesVoxelBoundary =
+                    any(notEqual(inVoxelCoord, outVoxelCoord));
+                uint extVoxel = 0u;
+                const bool extVoxelValid =
+#if ORION_GLASS_PANE_EXIT_FIX
+                    crossesVoxelBoundary &&
+#endif
+                    vptReadSourceVoxel(outVoxelCoord, extVoxel);
+                if((extVoxelValid && ((extVoxel & 3u) == 2u))
+#if ORION_GLASS_CAUSTICA_VOLUME
+                   || (!extVoxelValid && crossesVoxelBoundary &&
+                       getWaterEvent(hitState) == RT_WATER_AIR_TO_WATER &&
+                       hit.hitDistance < 1.15)
+#endif
+                )
+                {
+                    travelOrigin = hitPosition - faceNormal * 0.002;
+                    accumulatedGlassOpticalDist += 0.002;
+#if ORION_GLASS_CAUSTICA_VOLUME
+                    if(internalGlassSkips < 6)
+                    {
+                        ++internalGlassSkips;
+                        --slabStep;
+                    }
+#endif
+                    continue;
+                }
+
+#if ORION_GLASS_CAUSTICA_VOLUME
+                const float maxInternalExitF = min(entryFresnel, 0.06);
+#else
+                const float maxInternalExitF = min(entryFresnel, 0.10);
+#endif
+                vec3 exitRefracted =
+                    refract(travelDirection, faceNormal, max(currentIor, 1.0));
+                if(dot(exitRefracted, exitRefracted) > 1.0e-8)
+                {
+                    const float exitFresnel = min(
+                        clamp(
+                            glassDielectricFresnel(interfaceCosine, currentIor, 1.0),
+                            0.0,
+                            VPT_GLASS_MAX_FRESNEL),
+                        maxInternalExitF);
+                    throughput *= (1.0 - exitFresnel);
+                    const vec3 exitDirNorm = normalize(exitRefracted);
+#if ORION_GLASS_PANE_EXIT_FIX
+                    const float exitAlign =
+                        smoothstep(0.90, 0.98, dot(exitDirNorm, viewDirection));
+                    travelDirection = normalize(mix(
+                        viewDirection,
+                        exitDirNorm,
+                        exitAlign * clamp(VPT_GLASS_BENT_STRENGTH, 0.0, 1.0)));
+#else
+                    travelDirection = (dot(exitDirNorm, viewDirection) < 0.94)
+                        ? viewDirection
+                        : normalize(mix(
+                            viewDirection,
+                            exitDirNorm,
+                            clamp(VPT_GLASS_BENT_STRENGTH, 0.0, 1.0)));
+#endif
+                }
+                else
+                {
+                    const float exitFresnel = min(
+                        clamp(
+                            glassDielectricFresnel(interfaceCosine, 1.0, currentIor),
+                            0.0,
+                            VPT_GLASS_MAX_FRESNEL),
+                        maxInternalExitF);
+                    throughput *= (1.0 - exitFresnel);
+                    travelDirection = viewDirection;
+                }
+                insideGlass = false;
+                currentIor = 1.0;
+#if ORION_GLASS_REMIX_PSTR_GUIDES
+                if(extVoxelValid && (((extVoxel & 3u) == 1u) || ((extVoxel & 3u) == 3u)))
+                {
+                    travelOrigin = hitPosition + faceNormal * 0.003;
+                    nextStepSkipGlass = true;
+                }
+                else
+                {
+                    travelOrigin = hitPosition - faceNormal * 0.0005;
+                    accumulatedGlassOpticalDist += 0.0005;
+                }
+                continue;
+#endif
+            }
+            else
+            {
+                const float nextIor =
+                    max(glassIorForProfile(int(getTransparentProfile(hitState))), 1.0);
+                const float nextEntryFresnel = min(
+                    clamp(
+                        glassDielectricFresnel(interfaceCosine, 1.0, nextIor),
+                        0.0,
+                        VPT_GLASS_MAX_FRESNEL),
+#if ORION_GLASS_CAUSTICA_VOLUME
+                    0.04
+#else
+                    0.06
+#endif
+                );
+                const vec3 rawFaceTint =
+                    clamp(unpackAlbedoUnorm(hit.albedoPacked), vec3(0.0), vec3(1.0));
+#if ORION_GLASS_CAUSTICA_VOLUME
+                const vec3 faceTint = isClearGlassHit(hitState)
+                    ? vec3(1.0)
+                    : pow(max(rawFaceTint, vec3(0.05)), vec3(GI_GLASS_DYE_STRENGTH * 0.25));
+#else
+                const vec3 faceTint =
+                    pow(rawFaceTint, vec3(GI_GLASS_DYE_STRENGTH * 0.45));
+#endif
+                throughput *= (1.0 - nextEntryFresnel) * faceTint;
+#if VPT_GLASS_TRANSMIT_BENT
+                {
+                    const vec3 nextBent = refract(
+                        viewDirection,
+                        faceNormal,
+                        1.0 / max(nextIor, 1.0e-6));
+                    if(dot(nextBent, nextBent) > 1.0e-8)
+                    {
+                        travelDirection = normalize(mix(
+                            viewDirection,
+                            normalize(nextBent),
+                            clamp(VPT_GLASS_BENT_STRENGTH, 0.0, 1.0)));
+                    }
+                }
+#endif
+                insideGlass = true;
+                currentIor = nextIor;
+            }
+#else
             if(insideGlass)
             {
                 // Exit face (glass -> air): restore air-side ray direction via Snell
@@ -878,10 +1049,12 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     refract(travelDirection, faceNormal, max(currentIor, 1.0));
                 if(dot(exitRefracted, exitRefracted) > 1.0e-8)
                 {
-                    const float exitFresnel = clamp(
-                        glassDielectricFresnel(interfaceCosine, currentIor, 1.0),
-                        0.0,
-                        VPT_GLASS_MAX_FRESNEL);
+                    const float exitFresnel = min(
+                        clamp(
+                            glassDielectricFresnel(interfaceCosine, currentIor, 1.0),
+                            0.0,
+                            VPT_GLASS_MAX_FRESNEL),
+                        entryFresnel);
                     throughput *= (1.0 - exitFresnel);
                     travelDirection = normalize(mix(
                         viewDirection,
@@ -891,10 +1064,12 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 else
                 {
                     // Guard against TIR blackouts on perpendicular block corners.
-                    const float exitFresnel = clamp(
-                        glassDielectricFresnel(interfaceCosine, 1.0, currentIor),
-                        0.0,
-                        VPT_GLASS_MAX_FRESNEL);
+                    const float exitFresnel = min(
+                        clamp(
+                            glassDielectricFresnel(interfaceCosine, 1.0, currentIor),
+                            0.0,
+                            VPT_GLASS_MAX_FRESNEL),
+                        entryFresnel);
                     throughput *= (1.0 - exitFresnel);
                     travelDirection = viewDirection;
                 }
@@ -951,6 +1126,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 insideGlass = true;
                 currentIor = nextIor;
             }
+#endif
             travelOrigin = hitPosition - faceNormal * 0.002;
             accumulatedGlassOpticalDist += 0.002;
             continue;
@@ -1088,18 +1264,19 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
                 hit.state = makeTraceState(gwInside ? RT_PURPOSE_WATER_MEDIUM : RT_PURPOSE_FULL) |
                     RT_STATE_GI_SKIP_CLOUDS_BIT |
-                    RT_STATE_GI_NO_POM_BIT;
+                    RT_STATE_GI_NO_POM_BIT |
+                    (gwInside ? 0u : RT_STATE_EXACT_RECEIVER_BIT);
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
                 serTraceRay(
                     gwOrigin, 0.01, gwDir, 10000.0,
-                    secondaryTraverseFlags(), 0xcfu, uint(gwStep));
+                    secondaryTraverseFlags(), 0xcdu, uint(gwStep));
 #else
 #ifdef RT_ENABLE_SER
                 if(cam.perfSerAb.z != 0u)
                 {
                     serTraceRay(
                         gwOrigin, 0.01, gwDir, 10000.0,
-                        secondaryTraverseFlags(), 0xcfu, uint(gwStep));
+                        secondaryTraverseFlags(), 0xcdu, uint(gwStep));
                 }
                 else
 #endif
@@ -1110,7 +1287,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     traceRayEXT(
                         topLevelAS,
                         secondaryTraverseFlags(),
-                        0xcfu,
+                        0xcdu,
                         0, 0, 0,
                         gwOrigin, 0.01, gwDir, 10000.0, 0);
                 }
@@ -1242,6 +1419,114 @@ vec3 tracePrimaryDielectricGlassRadiance(
         break;
     }
 
+#if ORION_GLASS_CLUSTER_BLACK_FIX
+    if(!reachedEndpoint && max(throughput.r, max(throughput.g, throughput.b)) > 1.0e-5)
+    {
+#if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
+        const vec3 fallbackDir = (insideGlass || dot(travelDirection, viewDirection) < 0.94)
+            ? viewDirection
+            : travelDirection;
+#else
+        const vec3 fallbackDir = travelDirection;
+#endif
+        hit.hitDistance = 1.0;
+        hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
+        hit.state = makeTraceState(RT_PURPOSE_FULL) |
+            RT_STATE_GI_NO_POM_BIT |
+            RT_STATE_GI_SKIP_CLOUDS_BIT |
+            RT_STATE_EXACT_RECEIVER_BIT;
+#else
+    if(!reachedEndpoint && max(throughput.r, max(throughput.g, throughput.b)) > 1.0e-4)
+    {
+#if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
+        const vec3 fallbackDir = insideGlass ? viewDirection : travelDirection;
+#else
+        const vec3 fallbackDir = travelDirection;
+#endif
+        hit.hitDistance = 1.0;
+        hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
+        hit.state = makeTraceState(RT_PURPOSE_FULL) |
+            RT_STATE_GI_NO_POM_BIT |
+            RT_STATE_GI_SKIP_CLOUDS_BIT |
+            RT_STATE_EXACT_RECEIVER_BIT;
+#endif
+        #ifdef ORION_RT_STAGE_COUNTERS
+        rtCntRayIssued();
+        #endif
+        traceRayEXT(
+            topLevelAS,
+            gl_RayFlagsNoneEXT,
+            0x04u,
+            0,
+            0,
+            0,
+            travelOrigin,
+            0.002,
+            fallbackDir,
+            10000.0,
+            0
+        );
+        if(hit.hitDistance < 0.0)
+        {
+            transmittedRadiance += throughput * unpackAlbedoUnorm(hit.albedoPacked);
+#if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
+            rrGlassPaneTransmissionFilter = clamp(throughput, vec3(0.0), vec3(1.0));
+#if GI_GLASS_DOMINANT_GUIDE
+            glassLobeTransmissionWeight = rrGlassPaneTransmissionFilter;
+#endif
+#endif
+            reachedEndpoint = true;
+        }
+        else if(getHitClass(hit.state) == RT_HIT_WATER)
+        {
+#if ORION_GLASS_CAUSTICA_VOLUME
+            vec3 waterHitN = normalize(hit.normal);
+            if(dot(waterHitN, fallbackDir) > 0.0)
+            {
+                waterHitN = -waterHitN;
+            }
+            const float waterHitCos = clamp(-dot(fallbackDir, waterHitN), 0.0, 1.0);
+            const float waterHitF = fresnelSchlickScalar(waterHitCos, 0.02);
+            const vec3 waterHitReflDir = normalize(reflect(fallbackDir, waterHitN));
+            const vec3 waterHitPos = travelOrigin + fallbackDir * hit.hitDistance;
+            const vec3 waterHitSky = mix(
+                waterScatterColorAt(waterHitPos.xz) * getSurfaceAmbientRadiance() * 0.6,
+                samplePhysicalClearSkyForAerialPerspective(waterHitReflDir),
+                smoothstep(-0.05, 0.25, waterHitReflDir.y)
+            );
+            const vec3 waterHitBase =
+                unpackAlbedoUnorm(hit.albedoPacked) *
+                evaluateDeterministicIndirectAmbient(waterHitN, 0.85);
+            transmittedRadiance += throughput * mix(waterHitBase, waterHitSky, waterHitF);
+#else
+            transmittedRadiance += throughput *
+                (unpackAlbedoUnorm(hit.albedoPacked) *
+                 evaluateDeterministicIndirectAmbient(normalize(hit.normal), 0.85));
+#endif
+#if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
+            rrGlassPaneTransmissionFilter = clamp(throughput, vec3(0.0), vec3(1.0));
+#if GI_GLASS_DOMINANT_GUIDE
+            glassLobeTransmissionWeight = rrGlassPaneTransmissionFilter;
+#endif
+#endif
+            reachedEndpoint = true;
+        }
+        else
+        {
+            accumulatedGlassOpticalDist += hit.hitDistance;
+            travelDirection = fallbackDir;
+            opqHitPos = travelOrigin + fallbackDir * hit.hitDistance;
+            opqHitNormal = normalize(hit.normal);
+            opqHitAlbedo = unpackAlbedoUnorm(hit.albedoPacked);
+            opqHitRoughness = hit.roughness;
+            opqHitF0Metal = hit.f0Metal;
+            opqHitEmission = hit.emission;
+            opqHitPomSelfShadow = hit.pomSelfShadow;
+            hitOpaqueReceiver = true;
+            reachedEndpoint = true;
+        }
+    }
+
     if(hitOpaqueReceiver)
     {
         transmissionInfo.waterPathLength = max(accumulatedGlassOpticalDist, 0.0);
@@ -1260,6 +1545,66 @@ vec3 tracePrimaryDielectricGlassRadiance(
 
         // 2026-11-27: 100% 确定性零噪点着色（空气侧单发太阳可见性 + 确定性 VPT 局部光 +
         // 确定性动态光源 + 确定性半球环境光；彻底消除 1-spp RIS 与随机 GI 噪点）。
+#if ORION_GLASS_RECEIVER_SKY_GI
+        float glassRxSkyOpen = 0.65;
+        if(opqHitNormal.y < -0.25)
+        {
+            glassRxSkyOpen = 0.32;
+        }
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+        else
+        {
+            const vec3 glassRxSkyRayDir = normalize(
+                opqHitNormal * 0.35 + vec3(0.0, 0.85, 0.0));
+            rayQueryEXT glassRxSkyQuery;
+            rayQueryInitializeEXT(
+                glassRxSkyQuery,
+                topLevelAS,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                0x04u,
+                opqHitPos + opqHitNormal * 0.05,
+                0.02,
+                glassRxSkyRayDir,
+                48.0
+            );
+            while(rayQueryProceedEXT(glassRxSkyQuery)) {}
+            if(rayQueryGetIntersectionTypeEXT(glassRxSkyQuery, true) ==
+               gl_RayQueryCommittedIntersectionNoneEXT)
+            {
+                glassRxSkyOpen = 1.0;
+            }
+            else
+            {
+                const float skyHitDist =
+                    rayQueryGetIntersectionTEXT(glassRxSkyQuery, true);
+                glassRxSkyOpen = mix(0.18, 0.55, smoothstep(1.5, 16.0, skyHitDist));
+            }
+        }
+#endif
+        const vec3 glassRxSkyZenith =
+            samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+        vec3 glassRxSkyHemiDir =
+            normalize(mix(opqHitNormal, vec3(0.0, 1.0, 0.0), 0.45));
+        glassRxSkyHemiDir.y = max(glassRxSkyHemiDir.y, 0.03);
+        const vec3 glassRxSkySample =
+            samplePhysicalClearSkyForAerialPerspective(normalize(glassRxSkyHemiDir));
+        const vec3 glassRxSkyGi = max(
+            mix(glassRxSkyZenith, glassRxSkySample, 0.55),
+            glassRxSkyZenith * 0.50);
+        const float glassRxHemiLift = mix(
+            0.68,
+            1.0,
+            clamp(opqHitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        const vec3 glassRxIndirect =
+            opqHitAlbedo * (
+                glassRxSkyGi * (0.55 * 1.8) * glassRxSkyOpen * glassRxHemiLift +
+                evaluateDeterministicIndirectAmbient(opqHitNormal, glassRxSkyOpen)
+            );
+#else
+        const vec3 glassRxIndirect =
+            opqHitAlbedo * evaluateDeterministicIndirectAmbient(opqHitNormal, 1.0);
+#endif
+
         vec3 receiverRadiance =
             evaluateOpaqueSurfaceRadianceInMedium(
                 opqHitPos,
@@ -1283,7 +1628,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 opqHitNormal,
                 opqHitAlbedo,
                 receiverCameraDist) +
-            opqHitAlbedo * evaluateDeterministicIndirectAmbient(opqHitNormal, 1.0);
+            glassRxIndirect;
 
         rrGlassPaneTransmissionFilter =
             clamp(throughput, vec3(0.0), vec3(1.0));
@@ -1295,7 +1640,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
 
     if(!reachedEndpoint)
     {
-        // 板数预算用尽：用环境底光收尾，避免整块玻璃变黑。
+        // 板数预算用尽：按视线仰角向物理天空平滑收尾，避免堆叠玻璃内部变黑。
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
         rrGlassPaneTransmissionFilter =
             clamp(throughput, vec3(0.0), vec3(1.0));
@@ -1303,13 +1648,24 @@ vec3 tracePrimaryDielectricGlassRadiance(
         glassLobeTransmissionWeight = rrGlassPaneTransmissionFilter;
 #endif
 #endif
+#if ORION_GLASS_CAUSTICA_VOLUME
+        transmittedRadiance += throughput * mix(
+            getSurfaceAmbientRadiance() * 0.5,
+            samplePhysicalClearSkyForAerialPerspective(viewDirection),
+            smoothstep(-0.10, 0.15, viewDirection.y)
+        );
+#else
         transmittedRadiance += throughput * getSurfaceAmbientRadiance();
+#endif
     }
 
     const vec3 surfaceReflection =
         reflectionRadiance * slabReflection + sunSpecularGlint;
 
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_RADIANCE_DOMINANCE_FIX
+#if ORION_GLASS_FRESNEL_DOMINANCE
+    g_glassReflectionDominatesPixel = (entryFresnel >= 0.50);
+#else
     {
         const float reflRadLuma = dot(
             max(surfaceReflection, vec3(0.0)),
@@ -1320,6 +1676,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
         g_glassReflectionDominatesPixel =
             (reflRadLuma >= max(transRadLuma, 1.0e-4));
     }
+#endif
 #endif
 
 #if RR_STABLE_GLASS_RADIANCE

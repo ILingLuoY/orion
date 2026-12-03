@@ -17,11 +17,11 @@
 #define VPT_GLASS_DIELECTRIC_REWRITE 1
 #endif
 
-#if 1 // glass_chain_common.glsl 引用 73/74/75，绑定必须声明（未被调用即无运行期开销）
-// AlphaBlendSurface 的每像素状态由**命中着色器**读写（原文在
-// geometry_resolver.slangh:2196-2199 做 load -> update -> store），
-// 三张图的通道分配见 glass_chain_common.glsl 顶部。
-// =====================================================
+#ifndef ORION_SECONDARY_RAHIT
+#define ORION_SECONDARY_RAHIT 0
+#endif
+
+#if !VPT_GLASS_DIELECTRIC_REWRITE
 layout(binding = 73, set = 0, rgba16f)
 uniform image2D glassAlphaBlendGbufferImage;
 
@@ -39,10 +39,18 @@ uniform image2D glassAlphaBlendLightImage;
 // 2026-10-20: 结构体单源化，见 hit_payload.glsl（六个 shader 共用同一份布局）。
 #include "hit_payload.glsl"
 // 2026-10-25：透射事件与 main 共用同一套物理薄片数学 + 同一套链契约。
-// （glass_chain_common.glsl 的 glassChainEventThroughput 依赖 thinwall，纯函数无绑定，保留无成本。）
+#if !VPT_GLASS_DIELECTRIC_REWRITE
 #include "glass_dielectric_common.glsl"
+#endif
 #include "glass_thinwall_common.glsl"
+#if !VPT_GLASS_DIELECTRIC_REWRITE
 #include "glass_chain_common.glsl"
+#else
+bool glassChainIsTranslucentMaterial(float materialId)
+{
+    return materialId >= 2.0 && materialId <= 4.5;
+}
+#endif
 // RT 阶段三计数器（hits lane = any-hit 调用次数），整段由 ORION_RT_STAGE_COUNTERS 裁掉。
 #include "rt_stage_counters.glsl"
 
@@ -72,6 +80,9 @@ const uint RT_PURPOSE_GLASS_VISIBILITY = 5u;
 #ifndef GLASS_CAUSTIC_LIFT
 // 2026-11-13⑧：与 rgen_water_sun.glsl 的同名宏同值同义（阴影底 + 图案亮化）。
 #define GLASS_CAUSTIC_LIFT 0.5
+#endif
+#ifndef GI_CLEAR_GLASS_VISIBILITY_AS_AIR
+#define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 1
 #endif
 const uint RT_PURPOSE_PRIMARY_SKY       = 7u;
 // 2026-10-25 阶段 D：主射线透射段（单条射线 + any-hit 逐面累乘）。
@@ -288,8 +299,10 @@ layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
 // 2026-10-13：32 → 64。三处（本文件、rt_test.rchit、VulkanCore.cpp 的
 // ENTITY_RT_TEXTURE_SLOT_COUNT / 描述符池）必须同步，下面的 switch 也要补满。
 layout(binding = 36, set = 0) uniform sampler2D entityAtlases[128];
+#if !ORION_SECONDARY_RAHIT
 layout(binding = 37, set = 0) uniform sampler2D particleAtlases[3];
 layout(binding = 40, set = 0) uniform sampler2D rainStreakAtlas;
+#endif
 
 #ifndef ORION_ATLAS_DYNAMIC_INDEX
 #define ORION_ATLAS_DYNAMIC_INDEX 1
@@ -439,6 +452,7 @@ vec4 sampleEntityAlphaAtlas(uint textureSlot, vec2 uv)
 #endif
 }
 
+#if !ORION_SECONDARY_RAHIT
 vec4 sampleParticleAlphaAtlas(uint textureSlot, vec2 uv)
 {
     switch(textureSlot)
@@ -449,6 +463,7 @@ vec4 sampleParticleAlphaAtlas(uint textureSlot, vec2 uv)
         default: return vec4(0.0);
     }
 }
+#endif
 
 
 // 2026-10-23：原来这里是 5 份副本之一（且返回类型漂成了 int，其余四份是
@@ -589,7 +604,7 @@ void main() {
     rtCntHitAccepted();
     #endif
 
-#if RTAO_VISIBILITY_EARLYOUT
+#if RTAO_VISIBILITY_EARLYOUT && !ORION_SECONDARY_RAHIT
     // AO 可见性探针：写回命中距离后立即返回（见文件头 RTAO 修复注释）
     if((payload.state & RT_STATE_PURPOSE_MASK) == RT_PURPOSE_VISIBILITY_ONLY_AO)
     {
@@ -703,10 +718,10 @@ void main() {
     // 2026-10-03 决定性与 rchit 同名块一致：**voxy 分类默认关闭**（VOXY_LOD_ENABLE），
     // 否则实体/粒子/雨滴的负 pad1 标记会被误判成 voxy，整条动态几何被 alpha 剪裁吞掉。
 #ifndef VOXY_LOD_ENABLE
-#define VOXY_LOD_ENABLE 0
+#define VOXY_LOD_ENABLE 1
 #endif
     bool isVoxyAnyHit =
-        VOXY_LOD_ENABLE != 0 && voxyAnyHitMarker < -0.5 && materialId > 0.5;
+        VOXY_LOD_ENABLE != 0 && (lodInstanceRole() == LOD_ROLE_VOXY_LOD);
 
     float encodedTextureSlot =
         isVoxyAnyHit ? 0.0 :
@@ -715,6 +730,15 @@ void main() {
          v2.pad2 * barycentrics.z);
     uint entityTextureSlot = encodedTextureSlot > 0.5
         ? uint(round(encodedTextureSlot)) : 0u;
+#if ORION_SECONDARY_RAHIT
+    const uint particleTextureSlot = 0u;
+    const bool isRtWeatherRain = false;
+    if(encodedTextureSlot < -0.5)
+    {
+        ignoreIntersectionEXT;
+        return;
+    }
+#else
     uint particleTextureSlot = encodedTextureSlot < -0.5
         ? uint(round(-encodedTextureSlot)) : 0u;
     float particleMarker =
@@ -725,17 +749,6 @@ void main() {
         particleTextureSlot != 0u &&
         particleMarker < -1.5;
 
-    // Rain should be visible only to the primary camera.  It must never
-    // shadow, occlude AO/GI/reflections, or participate in water/interface
-    // classification.
-    //
-    // 2026-09-20: extended from weather rain to EVERY captured particle.
-    // A particle quad is a camera-facing billboard, not world geometry, so
-    // any secondary ray hit turns into a hard parallelogram artefact: an
-    // invisible caster dropped a solid dark footprint onto the water floor
-    // (sun visibility) and the underwater view was silhouetted by sprites
-    // (water transmission).  Particles stay visible to the primary camera
-    // ray exactly as before; they simply stop being occluders.
     if(particleTextureSlot != 0u && getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY)
     {
         ignoreIntersectionEXT;
@@ -747,6 +760,7 @@ void main() {
     {
         return;
     }
+#endif
 
     // =====================================================
     // T1-2 Straight transparent continuation
@@ -800,6 +814,26 @@ void main() {
     }
 #endif
 
+#if GI_CLEAR_GLASS_VISIBILITY_AS_AIR
+    if(getRayPurpose(payload.state) == RT_PURPOSE_GLASS_VISIBILITY &&
+       !isVoxyAnyHit &&
+       entityTextureSlot == 0u &&
+       particleTextureSlot == 0u &&
+       materialId >= 2.0 && materialId < 2.05)
+    {
+        const vec3 visVertexColorRgb =
+            vec3(v0.r, v0.g, v0.b) * barycentrics.x +
+            vec3(v1.r, v1.g, v1.b) * barycentrics.y +
+            vec3(v2.r, v2.g, v2.b) * barycentrics.z;
+        if(glassVertexFactorIsFaceShade(visVertexColorRgb))
+        {
+            payload.glassAlpha = 1.0;
+            ignoreIntersectionEXT;
+            return;
+        }
+    }
+#endif
+
     // 提取顶点颜色 / Alpha 与图集颜色 / Alpha。
     // The alpha test defines the visible cutout silhouette.  It must
     // use the same unfiltered base-atlas texel as closest-hit, otherwise
@@ -811,6 +845,7 @@ void main() {
         // their (u, v) are atlas-mip coordinates, not Minecraft atlas UVs.
         atlasSample = vec4(1.0);
     }
+#if !ORION_SECONDARY_RAHIT
     else if(isRtWeatherRain)
     {
         // Each weather quad selects one tile from the dedicated RGBA streak
@@ -821,6 +856,7 @@ void main() {
     {
         atlasSample = sampleParticleAlphaAtlas(particleTextureSlot, texCoord);
     }
+#endif
     else if(entityTextureSlot != 0u)
     {
         atlasSample = sampleEntityAlphaAtlas(entityTextureSlot, texCoord);
@@ -909,6 +945,7 @@ void main() {
         ignoreIntersectionEXT;
         return;
     }
+#if !ORION_SECONDARY_RAHIT
     if(isRtWeatherRain)
     {
         // Ray tracing has no fixed-function alpha blending here.  Use stable
@@ -931,6 +968,7 @@ void main() {
             return;
         }
     }
+#endif
     if(
     transparentPassthrough &&
     glassChainIsTranslucentMaterial(materialId)
@@ -1223,7 +1261,7 @@ if(
 // （rgen_water_sun.glsl GLASS_CAUSTIC_LEVEL）同一物理口径。染色玻璃（含白/
 // 灰染料，色值不等于四档 shade）不受影响。
 // 回退：-DGI_CLEAR_GLASS_VISIBILITY_AS_AIR=1 恢复清玻璃当空气。
-#define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 0
+#define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 1
 #endif
 #if GI_CLEAR_GLASS_VISIBILITY_AS_AIR
         // =====================================================
@@ -1260,7 +1298,7 @@ if(
         // block contributes exactly one filter.
         #ifndef ORION_GLASS_MEDIUM_STATE
         // 2026-10-25 阶段 C 总闸（默认 1）。置 0 = 逐位回到面序奇偶旧档。
-        #define ORION_GLASS_MEDIUM_STATE 1
+        #define ORION_GLASS_MEDIUM_STATE 0
         #endif
         #if ORION_GLASS_MEDIUM_STATE
         // =====================================================
@@ -1337,7 +1375,6 @@ if(
         // —— parallaxRayTravel 只剩面序一个用途，重置不再连预算一起清零。
         payload.parallaxRayTravel =
             float(glassFaceOrdinal + 1u);
-            0.0 + 1.0;
         #endif
 
 
@@ -1455,7 +1492,7 @@ if(
                 unpackAlbedoUnorm(payload.albedoPacked).r,
                 max(unpackAlbedoUnorm(payload.albedoPacked).g, unpackAlbedoUnorm(payload.albedoPacked).b)
             ) < GI_GLASS_VISIBILITY_MIN_TRANSMITTANCE ||
-            0.0 >=
+            payload.parallaxRayTravel >=
                 float(GI_GLASS_VISIBILITY_MAX_FACES)
         )
         {

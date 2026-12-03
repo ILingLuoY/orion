@@ -4,12 +4,70 @@
 
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
+#include <iterator>
+
+namespace
+{
+    // Batch AL-1: Dynamic-only rebuild fast-path & cached static terrain TLAS instances.
+    std::unordered_set<uint64_t> s_trackedDynamicBlasKeys;
+    bool s_trackedDynamicBlasValid = false;
+    bool s_cachedOrderedTerrainValid = false;
+    bool s_cachedHasAnyLodInBlas = false;
+    bool s_orderedHadSlotFailure = false;
+    uint64_t s_cachedTerrainBlasSerial = 0u;
+
+    std::vector<VkAccelerationStructureInstanceKHR> s_cachedTerrainInstances;
+    std::vector<VkAccelerationStructureInstanceKHR> s_dynamicInstancesScratch;
+    uint32_t s_cachedTerrainWaterCount = 0u;
+    uint64_t s_cachedTerrainInstBlasSerial = 0u;
+    uint64_t s_cachedTerrainInstCullFp = 0u;
+    bool s_cachedTerrainInstancesValid = false;
+
+    uint64_t s_dynFastPathHits = 0u;
+    uint64_t s_dynFastPathMisses = 0u;
+    uint64_t s_terrainInstCacheHits = 0u;
+    uint64_t s_terrainInstCacheMisses = 0u;
+
+    inline uint64_t mixU64(uint64_t h, uint64_t v)
+    {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+
+    inline uint32_t floatBitsU32(float f)
+    {
+        uint32_t u = 0u;
+        std::memcpy(&u, &f, sizeof(u));
+        return u;
+    }
+
+    inline bool canonicalInstanceLess(
+        const VkAccelerationStructureInstanceKHR& a,
+        const VkAccelerationStructureInstanceKHR& b)
+    {
+        if(a.accelerationStructureReference != b.accelerationStructureReference)
+        {
+            return a.accelerationStructureReference < b.accelerationStructureReference;
+        }
+        if(a.instanceCustomIndex != b.instanceCustomIndex)
+        {
+            return a.instanceCustomIndex < b.instanceCustomIndex;
+        }
+        if(a.mask != b.mask)
+        {
+            return a.mask < b.mask;
+        }
+        return a.instanceShaderBindingTableRecordOffset <
+               b.instanceShaderBindingTableRecordOffset;
+    }
+}
 
 
 // === 核心逻辑：批量更新 Bindless 纹理描述符集 ===
 // === 新增：全局几何体动态重建核心 ===
 bool rebuildWorldGeometry(
-    size_t maxSectionUpdates
+    size_t maxSectionUpdates,
+    bool handOnlyDynamic
 )
 {
     if(
@@ -89,6 +147,8 @@ bool rebuildWorldGeometry(
             CaptureArenaSegment
         >
     > sectionUpdates;
+    std::unordered_set<uint64_t> activeDirtyDynamicClasses;
+    bool handOnlySkipEmpty = false;
 
 
 
@@ -278,8 +338,57 @@ bool rebuildWorldGeometry(
                 );
             }
         }
+        else if(handOnlyDynamic)
+        {
+            if(g_dirtyDynamicClassKeys.erase(HAND_RT_LAYER_KEY) > 0u)
+            {
+                activeDirtyDynamicClasses.insert(HAND_RT_LAYER_KEY);
+                SectionGeometrySplit split = takeSectionSplitFromPool();
+                geometryCaptureSectionLocked(
+                    ENTITY_RT_SPATIAL_KEY,
+                    split,
+                    &activeDirtyDynamicClasses);
+                sectionUpdates.emplace_back(
+                    ENTITY_RT_SPATIAL_KEY,
+                    captureArenaCommit(split));
+                returnSectionSplitToPool(std::move(split));
+            }
+            else
+            {
+                handOnlySkipEmpty = true;
+            }
+
+            bool anyEntitySpatialRemaining = false;
+            for(uint64_t remKey : g_dirtyDynamicClassKeys)
+            {
+                if((remKey & SPATIAL_SECTION_KEY_MASK) == ENTITY_RT_SPATIAL_KEY)
+                {
+                    anyEntitySpatialRemaining = true;
+                    break;
+                }
+            }
+            if(!anyEntitySpatialRemaining)
+            {
+                g_dirtySectionKeys.erase(ENTITY_RT_SPATIAL_KEY);
+            }
+
+            refreshDhLodSpatialSnapshotLocked();
+            g_forceSectionASReset = false;
+            bool capturedPending = false;
+            {
+                std::lock_guard<std::mutex> capturedLock(g_capturedSectionsMutex);
+                capturedPending =
+                    g_capturedSections.size() > g_capturedSectionsHead;
+            }
+            g_worldGeometryDirty.store(
+                !g_dirtySectionKeys.empty() || capturedPending,
+                std::memory_order_release
+            );
+        }
         else
         {
+            activeDirtyDynamicClasses.swap(g_dirtyDynamicClassKeys);
+
             const size_t batchCap =
                 std::min(maxSectionUpdates, effectiveSectionRebuildBatchCap());
 
@@ -320,9 +429,24 @@ bool rebuildWorldGeometry(
                 }
             }
 
-            const bool entityDirty =
-                g_dirtySectionKeys.find(ENTITY_RT_SPATIAL_KEY) !=
-                g_dirtySectionKeys.end();
+            std::vector<uint64_t> dirtyDynamicSpatialKeys;
+            for(uint64_t key : g_dirtySectionKeys)
+            {
+                if(isDynamicSpatialKey(key))
+                {
+                    dirtyDynamicSpatialKeys.push_back(key);
+                }
+            }
+            for(uint64_t dynClassKey : activeDirtyDynamicClasses)
+            {
+                const uint64_t sp = dynClassKey & SPATIAL_SECTION_KEY_MASK;
+                if(std::find(dirtyDynamicSpatialKeys.begin(), dirtyDynamicSpatialKeys.end(), sp) ==
+                   dirtyDynamicSpatialKeys.end())
+                {
+                    dirtyDynamicSpatialKeys.push_back(sp);
+                }
+            }
+            std::sort(dirtyDynamicSpatialKeys.begin(), dirtyDynamicSpatialKeys.end());
 
             const size_t adoptedCount =
                 std::min(capturedBatch.size(), batchCap);
@@ -336,27 +460,26 @@ bool rebuildWorldGeometry(
                 );
             }
 
+            const size_t dirtyTerrainBudget =
+                (batchCap > adoptedCount) ? (batchCap - adoptedCount) : 0u;
             const size_t selectedCount = std::min(
                 g_dirtySectionKeys.size(),
-                batchCap - adoptedCount
+                dirtyTerrainBudget
             );
-            sectionUpdates.reserve(adoptedCount + selectedCount);
+            sectionUpdates.reserve(
+                dirtyDynamicSpatialKeys.size() + adoptedCount + selectedCount);
 
             std::unordered_map<uint64_t, size_t> updateIndices;
-            updateIndices.reserve(selectedCount + 1u);
+            updateIndices.reserve(dirtyDynamicSpatialKeys.size() + selectedCount + 1u);
 
-            if(entityDirty)
+            for(uint64_t dynSpatialKey : dirtyDynamicSpatialKeys)
             {
-                // 2026-11-07g：这里不 take，推迟到真正捕获前（见下方捕获循环）。
-                // 否则"选 key"阶段就把池掏空，捕获线程唤醒即 miss。
+                const size_t idx = sectionUpdates.size();
                 sectionUpdates.emplace_back(
-                    ENTITY_RT_SPATIAL_KEY,
+                    dynSpatialKey,
                     CaptureArenaSegment{}
                 );
-                updateIndices.emplace(
-                    ENTITY_RT_SPATIAL_KEY,
-                    0u
-                );
+                updateIndices.emplace(dynSpatialKey, idx);
             }
 
             std::unordered_set<uint64_t> adoptedKeys;
@@ -364,8 +487,8 @@ bool rebuildWorldGeometry(
             for(size_t adopted = adoptedCount; adopted-- > 0u;)
             {
                 const uint64_t adoptedKey = capturedBatch[adopted].spatialKey;
-                if(g_dirtySectionKeys.find(adoptedKey) !=
-                   g_dirtySectionKeys.end())
+                if(isDynamicSpatialKey(adoptedKey) ||
+                   g_dirtySectionKeys.find(adoptedKey) != g_dirtySectionKeys.end())
                 {
                     continue;
                 }
@@ -404,7 +527,7 @@ bool rebuildWorldGeometry(
 
                 for(uint64_t sectionKey : g_dirtySectionKeys)
                 {
-                    if(sectionKey == ENTITY_RT_SPATIAL_KEY)
+                    if(isDynamicSpatialKey(sectionKey))
                     {
                         continue;
                     }
@@ -453,7 +576,6 @@ bool rebuildWorldGeometry(
                 for(const auto& nearestEntry : nearest)
                 {
                     const size_t updateIndex = sectionUpdates.size();
-                    // 2026-11-07g：同上，take 推迟到捕获前。
                     sectionUpdates.emplace_back(
                         nearestEntry.second,
                         CaptureArenaSegment{});
@@ -461,19 +583,21 @@ bool rebuildWorldGeometry(
                 }
             }
 
-
-            const bool onlyDynamicSection =
-                sectionUpdates.size() == 1u &&
-                sectionUpdates.front().first == ENTITY_RT_SPATIAL_KEY;
-            if(onlyDynamicSection)
+            const bool allDynamicSections =
+                !sectionUpdates.empty() &&
+                sectionUpdates.size() == dirtyDynamicSpatialKeys.size();
+            if(allDynamicSections)
             {
-                // 2026-11-07i：临时 split → 捕获 → commit 进 arena → 立刻还池。
-                SectionGeometrySplit split = takeSectionSplitFromPool();
-
-                geometryCaptureSectionLocked(ENTITY_RT_SPATIAL_KEY, split);
-
-                sectionUpdates.front().second = captureArenaCommit(split);
-                returnSectionSplitToPool(std::move(split));
+                for(auto& dynUpdate : sectionUpdates)
+                {
+                    SectionGeometrySplit split = takeSectionSplitFromPool();
+                    geometryCaptureSectionLocked(
+                        dynUpdate.first,
+                        split,
+                        &activeDirtyDynamicClasses);
+                    dynUpdate.second = captureArenaCommit(split);
+                    returnSectionSplitToPool(std::move(split));
+                }
             }
             else
             {
@@ -488,7 +612,9 @@ bool rebuildWorldGeometry(
                 size_t capturedCount = 0u;
                 for(size_t orderIndex = 0u; orderIndex < captureOrder.size(); ++orderIndex)
                 {
-                    if(orderIndex != 0u)
+                    const size_t captureIndex = captureOrder[orderIndex];
+                    const bool isDynCap = isDynamicSpatialKey(sectionUpdates[captureIndex].first);
+                    if(orderIndex != 0u && !isDynCap)
                     {
                         const double captureElapsedMs =
                             std::chrono::duration<double, std::milli>(
@@ -500,15 +626,12 @@ bool rebuildWorldGeometry(
                         }
                     }
 
-                    const size_t captureIndex = captureOrder[orderIndex];
-
-                    // 2026-11-07i：split 只在本次捕获内活着。填完立刻搬进 arena
-                    // 并还池 —— 池的稳态大小从此不再等于"在途段数"。
                     SectionGeometrySplit split = takeSectionSplitFromPool();
 
                     geometryCaptureSectionLocked(
                         sectionUpdates[captureIndex].first,
-                        split
+                        split,
+                        isDynCap ? &activeDirtyDynamicClasses : nullptr
                     );
 
                     sectionUpdates[captureIndex].second = captureArenaCommit(split);
@@ -532,32 +655,40 @@ bool rebuildWorldGeometry(
             }
             }
 
-
-        if(forceReset)
+        if(!handOnlyDynamic)
         {
-            g_dirtySectionKeys.clear();
-        }
-        else
-        {
-            for(const auto& update : sectionUpdates)
+            if(forceReset)
             {
-                g_dirtySectionKeys.erase(update.first);
+                g_dirtySectionKeys.clear();
+                g_dirtyDynamicClassKeys.clear();
             }
-        }
+            else
+            {
+                for(const auto& update : sectionUpdates)
+                {
+                    g_dirtySectionKeys.erase(update.first);
+                }
+            }
 
-        refreshDhLodSpatialSnapshotLocked();
+            refreshDhLodSpatialSnapshotLocked();
 
-        g_forceSectionASReset = false;
-        bool capturedPending = false;
-        {
-            std::lock_guard<std::mutex> capturedLock(g_capturedSectionsMutex);
-            capturedPending =
-                g_capturedSections.size() > g_capturedSectionsHead;
+            g_forceSectionASReset = false;
+            bool capturedPending = false;
+            {
+                std::lock_guard<std::mutex> capturedLock(g_capturedSectionsMutex);
+                capturedPending =
+                    g_capturedSections.size() > g_capturedSectionsHead;
+            }
+            g_worldGeometryDirty.store(
+                !g_dirtySectionKeys.empty() || capturedPending,
+                std::memory_order_release
+            );
         }
-        g_worldGeometryDirty.store(
-            !g_dirtySectionKeys.empty() || capturedPending,
-            std::memory_order_release
-        );
+    }
+
+    if(handOnlySkipEmpty)
+    {
+        return true;
     }
 
     updateVramGovernor();
@@ -613,6 +744,10 @@ bool rebuildWorldGeometry(
             << " asSameTris=" << g_sectionASRebuildSameTris
             << " asRefitCand=" << g_sectionASRefitCandidateHits
             << " asRefitHits=" << g_sectionASRefitHits
+            << " dynFastHit=" << s_dynFastPathHits
+            << " dynFastMiss=" << s_dynFastPathMisses
+            << " tInstHit=" << s_terrainInstCacheHits
+            << " tInstMiss=" << s_terrainInstCacheMisses
             << std::fixed << std::setprecision(1)
             << std::fixed << std::setprecision(1)
             << " upWaitMs="
@@ -939,6 +1074,11 @@ bool rebuildWorldGeometry(
 
 
         g_sectionBLAS.clear();
+        ++g_terrainBlasMutationSerial;
+        s_trackedDynamicBlasKeys.clear();
+        s_trackedDynamicBlasValid = false;
+        s_cachedOrderedTerrainValid = false;
+        s_cachedTerrainInstancesValid = false;
     }
 
 
@@ -1018,7 +1158,18 @@ bool rebuildWorldGeometry(
                     pending < sectionUpdates.size();
                     ++pending)
                 {
-                    g_dirtySectionKeys.insert(sectionUpdates[pending].first);
+                    const uint64_t reqSpatial = sectionUpdates[pending].first;
+                    g_dirtySectionKeys.insert(reqSpatial);
+                    if(isDynamicSpatialKey(reqSpatial))
+                    {
+                        for(uint64_t dk : activeDirtyDynamicClasses)
+                        {
+                            if((dk & SPATIAL_SECTION_KEY_MASK) == reqSpatial)
+                            {
+                                g_dirtyDynamicClassKeys.insert(dk);
+                            }
+                        }
+                    }
                 }
                 g_worldGeometryDirty.store(
                     !g_dirtySectionKeys.empty(),
@@ -1130,7 +1281,8 @@ bool rebuildWorldGeometry(
             continue;
         }
 
-        if(sectionUpdateIndex != 0u && g_asBuilt && !forceReset)
+        if(sectionUpdateIndex != 0u && g_asBuilt && !forceReset &&
+           !isDynamicSpatialKey(update.first))
         {
             constexpr VkDeviceSize kMaxStagingBytesPerFrame = 6ull * 1024ull * 1024ull;
             const double rebuildElapsedMs =
@@ -1170,6 +1322,8 @@ bool rebuildWorldGeometry(
                 }
 
                 uint32_t previousTriangleCount = 0u;
+                uint32_t previousCapacityTriangleCount = 0u;
+                uint32_t previousActiveTriangleCount = 0u;
                 uint32_t previousMotionFloats = 0u;
                 VkDeviceSize previousVertexBytes = 0u;
                 VkDeviceSize previousUpdateScratchSize = 0u;
@@ -1181,6 +1335,8 @@ bool rebuildWorldGeometry(
                    old != g_sectionBLAS.end())
                 {
                     previousTriangleCount = old->second.triangleCount;
+                    previousCapacityTriangleCount = old->second.capacityTriangleCount;
+                    previousActiveTriangleCount = old->second.activeTriangleCount;
                     previousMotionFloats = old->second.vertexMotionFloats;
                     previousVertexBytes = old->second.vertexBytes;
                     previousUpdateScratchSize = old->second.updateScratchSize;
@@ -1215,6 +1371,14 @@ bool rebuildWorldGeometry(
                             ).count();
                         ++g_sectionASRetireCalls;
 
+                        if(isDynamicSpatialKey(classKey))
+                        {
+                            s_trackedDynamicBlasKeys.erase(classKey);
+                        }
+                        else
+                        {
+                            ++g_terrainBlasMutationSerial;
+                        }
                         g_sectionBLAS.erase(old);
                         hadPreviousSection = false;
                     };
@@ -1263,8 +1427,11 @@ bool rebuildWorldGeometry(
                             ? static_cast<uint32_t>((vertices.size() / 4u) * 2u)
                             : static_cast<uint32_t>(vertices.size() / 3u);
 
+                    const bool newHasMotion = !vertexMotion.empty();
+                    const bool previousHasMotion = (previousMotionFloats != 0u);
+
                     const uint32_t newMotionFloats =
-                        (!vertexMotion.empty())
+                        newHasMotion
                             ? static_cast<uint32_t>(vertices.size() * 3u)
                             : 0u;
 
@@ -1288,57 +1455,152 @@ bool rebuildWorldGeometry(
                             sizeof(float);
                     }
 
-                    if(newTriangleCount == previousTriangleCount &&
-                       newVertexBytes == previousVertexBytes &&
-                       newMotionFloats == previousMotionFloats &&
-                       !previousHadOpacityMicromap)
+                    const bool dynamicBucketMatch =
+                        isDynamicBlasClass(classKey) &&
+                        !opaqueGeometry &&
+                        !newIndexedGeometry &&
+                        !previousHadOpacityMicromap &&
+                        previousCapacityTriangleCount > 0u &&
+                        newTriangleCount <= previousCapacityTriangleCount &&
+                        (previousCapacityTriangleCount <= 1024u ||
+                         newTriangleCount * 8u >= previousCapacityTriangleCount) &&
+                        (newHasMotion == previousHasMotion);
+
+                    const bool exactStaticMatch =
+                        newTriangleCount == previousTriangleCount &&
+                        newVertexBytes == previousVertexBytes &&
+                        newMotionFloats == previousMotionFloats &&
+                        !previousHadOpacityMicromap;
+
+                    if(dynamicBucketMatch || exactStaticMatch)
                     {
                         auto refitEntry = g_sectionBLAS.find(classKey);
 
                         if(refitEntry != g_sectionBLAS.end())
                         {
+                            if(!isDynamicSpatialKey(classKey))
+                            {
+                                ++g_terrainBlasMutationSerial;
+                            }
                             RTSectionAS& refitSection = refitEntry->second;
 
-                            refitSection.pendingRefit = true;
+                            if(dynamicBucketMatch)
+                            {
+                                bool needInPlaceBuild = false;
+                                if(refitSection.hasDynamicRing)
+                                {
+                                    const uint32_t prevSlot = refitSection.activeDynamicSlot;
+                                    const uint32_t nextSlot =
+                                        (prevSlot + 1u) % DYNAMIC_BLAS_RING_SLOTS;
+                                    refitSection.refitSrcDynamicSlot = prevSlot;
+                                    refitSection.activeDynamicSlot = nextSlot;
+                                    syncSectionActiveDynamicSlot(refitSection);
+
+                                    const uint32_t prevActive = refitSection.activeTriangleCount;
+                                    const uint32_t triDelta =
+                                        (newTriangleCount >= prevActive)
+                                            ? (newTriangleCount - prevActive)
+                                            : (prevActive - newTriangleCount);
+                                    needInPlaceBuild =
+                                        !refitSection.dynamicRing[prevSlot].everBuilt ||
+                                        (refitSection.refitGeneration >= 64u) ||
+                                        (triDelta * 4u > std::max(prevActive, 16u));
+                                }
+                                else
+                                {
+                                    const uint32_t prevActive = refitSection.activeTriangleCount;
+                                    const uint32_t triDelta =
+                                        (newTriangleCount >= prevActive)
+                                            ? (newTriangleCount - prevActive)
+                                            : (prevActive - newTriangleCount);
+                                    needInPlaceBuild =
+                                        (refitSection.refitGeneration >= 64u) ||
+                                        (triDelta * 4u > std::max(prevActive, 16u));
+                                }
+
+                                if(needInPlaceBuild)
+                                {
+                                    refitSection.pendingRefit = false;
+                                    refitSection.pendingInPlaceRebuild = true;
+                                    refitSection.refitGeneration = 0u;
+                                }
+                                else
+                                {
+                                    refitSection.pendingRefit = true;
+                                    refitSection.pendingInPlaceRebuild = false;
+                                    ++refitSection.refitGeneration;
+                                }
+                                refitSection.activeTriangleCount = newTriangleCount;
+                            }
+                            else
+                            {
+                                refitSection.pendingRefit = true;
+                                refitSection.pendingInPlaceRebuild = false;
+                            }
                             sectionsNeedingBuild.push_back(&refitSection);
 
-                            constexpr VkDeviceSize STAGING_ALIGNMENT = 16;
+                            const bool directRingWrite =
+                                refitSection.hasDynamicRing &&
+                                refitSection.dynamicRing[refitSection.activeDynamicSlot].vertexMapped != nullptr;
 
-                            if(totalStagingBytes >
-                               std::numeric_limits<VkDeviceSize>::max() -
-                                   (STAGING_ALIGNMENT - 1))
+                            if(directRingWrite)
                             {
-                                throw std::runtime_error(
-                                    "Section refit staging offset overflow");
+                                writeDynamicRingVerticesDirect(
+                                    refitSection,
+                                    refitSection.dynamicRing[refitSection.activeDynamicSlot],
+                                    vertices,
+                                    vertexMotion,
+                                    refitSection.pendingInPlaceRebuild);
+                            }
+                            else
+                            {
+                                constexpr VkDeviceSize STAGING_ALIGNMENT = 16;
+
+                                if(totalStagingBytes >
+                                   std::numeric_limits<VkDeviceSize>::max() -
+                                       (STAGING_ALIGNMENT - 1))
+                                {
+                                    throw std::runtime_error(
+                                        "Section refit staging offset overflow");
+                                }
+
+                                const VkDeviceSize stagingOffset =
+                                    (totalStagingBytes + STAGING_ALIGNMENT - 1) &
+                                    ~(STAGING_ALIGNMENT - 1);
+
+                                if(stagingOffset >
+                                   std::numeric_limits<VkDeviceSize>::max() -
+                                       refitSection.vertexBytes)
+                                {
+                                    throw std::runtime_error(
+                                        "Section refit staging size overflow");
+                                }
+
+                                pendingUploads.push_back(
+                                    { &refitSection, vertices, stagingOffset,
+                                      vertexMotion, packedVertices }
+                                );
+                                totalStagingBytes =
+                                    stagingOffset + refitSection.vertexBytes;
                             }
 
-                            const VkDeviceSize stagingOffset =
-                                (totalStagingBytes + STAGING_ALIGNMENT - 1) &
-                                ~(STAGING_ALIGNMENT - 1);
-
-                            if(stagingOffset >
-                               std::numeric_limits<VkDeviceSize>::max() -
-                                   refitSection.vertexBytes)
-                            {
-                                throw std::runtime_error(
-                                    "Section refit staging size overflow");
-                            }
-
-                            pendingUploads.push_back(
-                                { &refitSection, vertices, stagingOffset,
-                                  vertexMotion, packedVertices }
-                            );
-                            totalStagingBytes =
-                                stagingOffset + refitSection.vertexBytes;
+                            const bool canUseUpdateScratch =
+                                refitSection.pendingRefit &&
+                                (!refitSection.hasDynamicRing ||
+                                 refitSection.dynamicRing[refitSection.refitSrcDynamicSlot].everBuilt);
+                            const VkDeviceSize scratchNeeded =
+                                canUseUpdateScratch
+                                    ? refitSection.updateScratchSize
+                                    : refitSection.buildScratchSize;
                             maxBLASScratchSize = std::max(
                                 maxBLASScratchSize,
-                                refitSection.updateScratchSize
+                                scratchNeeded
                             );
 
                             if(opaqueGeometry)
                             {
                                 rebuiltOpaqueTriangleCount +=
-                                    refitSection.triangleCount;
+                                    refitSection.activeTriangleCount;
                             }
                             else if(
                                 (classKey & ~SPATIAL_SECTION_KEY_MASK) ==
@@ -1346,7 +1608,7 @@ bool rebuildWorldGeometry(
                             )
                             {
                                 rebuiltWaterTriangleCount +=
-                                    refitSection.triangleCount;
+                                    refitSection.activeTriangleCount;
                             }
 
                             ++g_sectionASRefitHits;
@@ -1363,15 +1625,8 @@ bool rebuildWorldGeometry(
                     const std::chrono::steady_clock::time_point createStart =
                         std::chrono::steady_clock::now();
 
-                    const uint64_t classBits =
-                        classKey & ~SPATIAL_SECTION_KEY_MASK;
-                    const bool isHandClass = classBits == SECTION_AS_CLASS_HAND;
                     const bool dynamicRefitClass =
-                        !isHandClass && (
-                            classBits == SECTION_AS_CLASS_ENTITY ||
-                            classBits == SECTION_AS_CLASS_LOCAL_PLAYER ||
-                            classBits == SECTION_AS_CLASS_PARTICLE ||
-                            !vertexMotion.empty());
+                        isDynamicBlasClass(classKey) || !vertexMotion.empty();
                     const bool allowBlasRefit =
                         sectionBLASRefitEnabled() && dynamicRefitClass;
 
@@ -1402,35 +1657,60 @@ bool rebuildWorldGeometry(
                         throw std::runtime_error("duplicate Section BLAS key");
                     }
 
+                    if(isDynamicSpatialKey(classKey))
+                    {
+                        s_trackedDynamicBlasKeys.insert(classKey);
+                    }
+                    else
+                    {
+                        ++g_terrainBlasMutationSerial;
+                    }
+
                     RTSectionAS& insertedSection =
                         insertResult.first->second;
                     newSection = {};
                     sectionsNeedingBuild.push_back(&insertedSection);
 
-                    constexpr VkDeviceSize STAGING_ALIGNMENT = 16;
-                    if(totalStagingBytes >
-                       std::numeric_limits<VkDeviceSize>::max() -
-                           (STAGING_ALIGNMENT - 1))
-                    {
-                        throw std::runtime_error("Section staging offset overflow");
-                    }
+                    const bool directCreateRingWrite =
+                        insertedSection.hasDynamicRing &&
+                        insertedSection.dynamicRing[insertedSection.activeDynamicSlot].vertexMapped != nullptr;
 
-                    const VkDeviceSize stagingOffset =
-                        (totalStagingBytes + STAGING_ALIGNMENT - 1) &
-                        ~(STAGING_ALIGNMENT - 1);
-                    if(stagingOffset >
-                       std::numeric_limits<VkDeviceSize>::max() -
-                           insertedSection.vertexBytes)
+                    if(directCreateRingWrite)
                     {
-                        throw std::runtime_error("Section staging size overflow");
+                        writeDynamicRingVerticesDirect(
+                            insertedSection,
+                            insertedSection.dynamicRing[insertedSection.activeDynamicSlot],
+                            vertices,
+                            vertexMotion,
+                            true);
                     }
+                    else
+                    {
+                        constexpr VkDeviceSize STAGING_ALIGNMENT = 16;
+                        if(totalStagingBytes >
+                           std::numeric_limits<VkDeviceSize>::max() -
+                               (STAGING_ALIGNMENT - 1))
+                        {
+                            throw std::runtime_error("Section staging offset overflow");
+                        }
 
-                    pendingUploads.push_back(
-                        { &insertedSection, vertices, stagingOffset,
-                          vertexMotion, packedVertices }
-                    );
-                    totalStagingBytes =
-                        stagingOffset + insertedSection.vertexBytes;
+                        const VkDeviceSize stagingOffset =
+                            (totalStagingBytes + STAGING_ALIGNMENT - 1) &
+                            ~(STAGING_ALIGNMENT - 1);
+                        if(stagingOffset >
+                           std::numeric_limits<VkDeviceSize>::max() -
+                               insertedSection.vertexBytes)
+                        {
+                            throw std::runtime_error("Section staging size overflow");
+                        }
+
+                        pendingUploads.push_back(
+                            { &insertedSection, vertices, stagingOffset,
+                              vertexMotion, packedVertices }
+                        );
+                        totalStagingBytes =
+                            stagingOffset + insertedSection.vertexBytes;
+                    }
                     maxBLASScratchSize = std::max(
                         maxBLASScratchSize,
                         scratchSize
@@ -1573,6 +1853,14 @@ bool rebuildWorldGeometry(
         {
             const RtGeometryClassPlan& plan =
                 geometryClassPlan[classIndex];
+
+            if(!forceReset &&
+               isDynamicBlasClass(plan.classKey) &&
+               activeDirtyDynamicClasses.find(plan.classKey) ==
+                   activeDirtyDynamicClasses.end())
+            {
+                continue;
+            }
 
             const uint64_t planClassBits =
                 plan.classKey & ~SPATIAL_SECTION_KEY_MASK;
@@ -1779,11 +2067,14 @@ bool rebuildWorldGeometry(
     if(!pendingUploads.empty())
     {
         RtxSectionBuildBufferSlot vertexStagingSlot;
+        void* mappedStaging = nullptr;
+        bool tempMappedStaging = false;
 
         if(g_vertexStagingPool.tryAcquire(totalStagingBytes, vertexStagingSlot))
         {
             vertexStagingBuffer = vertexStagingSlot.buffer;
             vertexStagingMemory = vertexStagingSlot.memory;
+            mappedStaging = vertexStagingSlot.mapped;
 
             g_sectionBuildPoolReuseCount += 1u;
         }
@@ -1805,29 +2096,42 @@ bool rebuildWorldGeometry(
                 true
             );
 
+            if(vkMapMemory(
+                   g_device,
+                   vertexStagingMemory,
+                   0,
+                   VK_WHOLE_SIZE,
+                   0,
+                   &mappedStaging) != VK_SUCCESS)
+            {
+                mappedStaging = nullptr;
+            }
+
             g_vertexStagingPool.adopt(
                 vertexStagingBuffer,
                 vertexStagingMemory,
-                vertexStagingSlotBytes
+                vertexStagingSlotBytes,
+                mappedStaging
             );
 
             g_sectionBuildPoolAllocCount += 1u;
         }
 
-
-        void* mappedStaging = nullptr;
-
-        check(
-            vkMapMemory(
-                g_device,
-                vertexStagingMemory,
-                0,
-                totalStagingBytes,
-                0,
-                &mappedStaging
-            ),
-            "map batched Section staging buffer failed"
-        );
+        if(mappedStaging == nullptr)
+        {
+            check(
+                vkMapMemory(
+                    g_device,
+                    vertexStagingMemory,
+                    0,
+                    totalStagingBytes,
+                    0,
+                    &mappedStaging
+                ),
+                "map batched Section staging buffer failed"
+            );
+            tempMappedStaging = true;
+        }
 
 
         uint8_t* stagingBytes =
@@ -1886,42 +2190,81 @@ bool rebuildWorldGeometry(
                 );
             }
 
+            const VkDeviceSize allocatedVertexRegionBytes =
+                (upload.section->vertexMotionFloats != 0u)
+                    ? upload.section->vertexMotionOffset
+                    : upload.section->vertexBytes;
+
+            if(!upload.section->packedSectionVertices &&
+               allocatedVertexRegionBytes > vertexOnlyBytes &&
+               !upload.vertices.empty())
+            {
+                // Pad trailing bucketed dynamic slots with finite zero-area
+                // collapsed triangles so MODE_UPDATE never sees active<->NaN transitions.
+                Vertex deg{};
+                deg.x = upload.vertices[0].x;
+                deg.y = upload.vertices[0].y;
+                deg.z = upload.vertices[0].z;
+                Vertex* const padDst =
+                    reinterpret_cast<Vertex*>(
+                        stagingBytes +
+                        static_cast<size_t>(upload.stagingOffset) +
+                        static_cast<size_t>(vertexOnlyBytes));
+                const size_t padCount =
+                    static_cast<size_t>(allocatedVertexRegionBytes - vertexOnlyBytes) /
+                    sizeof(Vertex);
+                for(size_t padIdx = 0u; padIdx < padCount; ++padIdx)
+                {
+                    padDst[padIdx] = deg;
+                }
+            }
+
             const VkDeviceSize motionTailBytes =
                 upload.section->vertexBytes -
-                vertexOnlyBytes;
+                allocatedVertexRegionBytes;
 
             if(motionTailBytes > 0u)
             {
                 uint8_t* const tail =
                     stagingBytes +
                     static_cast<size_t>(upload.stagingOffset) +
-                    static_cast<size_t>(vertexOnlyBytes);
+                    static_cast<size_t>(allocatedVertexRegionBytes);
 
-                std::memset(
-                    tail,
-                    0,
-                    static_cast<size_t>(motionTailBytes)
-                );
+                const size_t copyBytes = upload.motion.empty()
+                    ? 0u
+                    : std::min(
+                          static_cast<size_t>(motionTailBytes),
+                          upload.motion.size() * sizeof(float)
+                      );
 
-                if(!upload.motion.empty())
+                if(copyBytes > 0u)
                 {
                     std::memcpy(
                         tail,
                         upload.motion.data(),
-                        std::min(
-                            static_cast<size_t>(motionTailBytes),
-                            upload.motion.size() * sizeof(float)
-                        )
+                        copyBytes
+                    );
+                }
+
+                if(static_cast<size_t>(motionTailBytes) > copyBytes)
+                {
+                    std::memset(
+                        tail + copyBytes,
+                        0,
+                        static_cast<size_t>(motionTailBytes) - copyBytes
                     );
                 }
             }
         }
 
 
-        vkUnmapMemory(
-            g_device,
-            vertexStagingMemory
-        );
+        if(tempMappedStaging)
+        {
+            vkUnmapMemory(
+                g_device,
+                vertexStagingMemory
+            );
+        }
     }
 
 
@@ -1977,6 +2320,7 @@ bool rebuildWorldGeometry(
     static size_t s_orderedDynamicCount = 0u;
     static uint64_t s_orderedDynamicFingerprint = 0xcbf29ce484222325ull;
     static std::vector<RTSectionAS*> s_dynamicSectionsScratch;
+    static std::vector<std::pair<uint64_t, RTSectionAS*>> s_orderedKeyPtrScratch;
 
     const uint64_t sectionRevisionNow =
         g_terrainGeometryRevision.load(std::memory_order_acquire);
@@ -1988,65 +2332,130 @@ bool rebuildWorldGeometry(
     bool hasAnyLodInBlas = false;
     s_dynamicSectionsScratch.clear();
 
-    for(auto& fingerprintEntry : g_sectionBLAS)
-    {
-        const uint64_t entrySpatialKey =
-            fingerprintEntry.first & SPATIAL_SECTION_KEY_MASK;
-        if(!hasAnyLodInBlas &&
-           (((fingerprintEntry.first & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y) ||
-            isDhLodSpatialKey(entrySpatialKey)))
-        {
-            hasAnyLodInBlas = true;
-        }
-        uint64_t entryHash = 0xcbf29ce484222325ull;
-        entryHash = (entryHash ^ fingerprintEntry.first) * 0x100000001b3ull;
-        entryHash =
-            (entryHash ^
-             static_cast<uint64_t>(
-                 reinterpret_cast<uintptr_t>(&fingerprintEntry.second))) *
-            0x100000001b3ull;
-        entryHash =
-            (entryHash ^
-             static_cast<uint64_t>(fingerprintEntry.second.blasAddress)) *
-            0x100000001b3ull;
-        entryHash =
-            (entryHash ^
-             static_cast<uint64_t>(fingerprintEntry.second.vertexAddress)) *
-            0x100000001b3ull;
-        entryHash =
-            (entryHash ^
-             static_cast<uint64_t>(fingerprintEntry.second.triangleCount)) *
-            0x100000001b3ull;
+    const bool cachedSectionListTruncated =
+        orderedSections.size() != s_orderedSectionsCount;
 
-        const bool isDynamicEntry =
-            (fingerprintEntry.first & SPATIAL_SECTION_KEY_MASK) ==
-            ENTITY_RT_SPATIAL_KEY;
-        if(isDynamicEntry)
+    const bool canUseDynamicOnlyRoleScan =
+        s_sectionRoleCacheEnabled &&
+        s_trackedDynamicBlasValid &&
+        s_cachedOrderedTerrainValid &&
+        !cachedSectionListTruncated &&
+        !s_orderedHadSlotFailure &&
+        sectionRevisionNow == s_orderedSectionsRevision &&
+        g_terrainBlasMutationSerial == s_cachedTerrainBlasSerial;
+
+    if(canUseDynamicOnlyRoleScan)
+    {
+        ++s_dynFastPathHits;
+        hasAnyLodInBlas = s_cachedHasAnyLodInBlas;
+        terrainCountNow = s_orderedTerrainCount;
+        terrainFingerprintNow = s_orderedTerrainFingerprint;
+
+        for(const uint64_t dynKey : s_trackedDynamicBlasKeys)
         {
-            dynamicFingerprintNow =
-                (dynamicFingerprintNow ^ entryHash) * 0x100000001b3ull;
+            const auto dynIt = g_sectionBLAS.find(dynKey);
+            if(dynIt == g_sectionBLAS.end())
+            {
+                continue;
+            }
+            uint64_t entryHash = 0xcbf29ce484222325ull;
+            entryHash = (entryHash ^ dynIt->first) * 0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(
+                     reinterpret_cast<uintptr_t>(&dynIt->second))) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(dynIt->second.blasAddress)) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(dynIt->second.vertexAddress)) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(dynIt->second.triangleCount)) *
+                0x100000001b3ull;
+
+            dynamicFingerprintNow += entryHash;
             ++dynamicCountNow;
-            s_dynamicSectionsScratch.push_back(&fingerprintEntry.second);
+            s_dynamicSectionsScratch.push_back(&dynIt->second);
         }
-        else
+        std::sort(
+            s_dynamicSectionsScratch.begin(),
+            s_dynamicSectionsScratch.end(),
+            [](const RTSectionAS* a, const RTSectionAS* b)
+            {
+                return a->sectionKey < b->sectionKey;
+            });
+    }
+    else
+    {
+        ++s_dynFastPathMisses;
+        s_trackedDynamicBlasKeys.clear();
+        s_orderedKeyPtrScratch.clear();
+        s_orderedKeyPtrScratch.reserve(g_sectionBLAS.size());
+        for(auto& fingerprintEntry : g_sectionBLAS)
         {
-            terrainFingerprintNow =
-                (terrainFingerprintNow ^ entryHash) * 0x100000001b3ull;
-            ++terrainCountNow;
+            s_orderedKeyPtrScratch.emplace_back(
+                fingerprintEntry.first,
+                &fingerprintEntry.second);
+            const uint64_t entrySpatialKey =
+                fingerprintEntry.first & SPATIAL_SECTION_KEY_MASK;
+            if(!hasAnyLodInBlas &&
+               (((fingerprintEntry.first & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y) ||
+                isDhLodSpatialKey(entrySpatialKey)))
+            {
+                hasAnyLodInBlas = true;
+            }
+            uint64_t entryHash = 0xcbf29ce484222325ull;
+            entryHash = (entryHash ^ fingerprintEntry.first) * 0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(
+                     reinterpret_cast<uintptr_t>(&fingerprintEntry.second))) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(fingerprintEntry.second.blasAddress)) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(fingerprintEntry.second.vertexAddress)) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(fingerprintEntry.second.triangleCount)) *
+                0x100000001b3ull;
+
+            const bool isDynamicEntry =
+                isDynamicSpatialKey(fingerprintEntry.first);
+            if(isDynamicEntry)
+            {
+                dynamicFingerprintNow += entryHash;
+                ++dynamicCountNow;
+                s_dynamicSectionsScratch.push_back(&fingerprintEntry.second);
+                s_trackedDynamicBlasKeys.insert(fingerprintEntry.first);
+            }
+            else
+            {
+                terrainFingerprintNow =
+                    (terrainFingerprintNow ^ entryHash) * 0x100000001b3ull;
+                ++terrainCountNow;
+            }
         }
+        s_trackedDynamicBlasValid = true;
+        s_cachedHasAnyLodInBlas = hasAnyLodInBlas;
     }
 
     const uint64_t sectionSetFingerprintNow =
         (terrainFingerprintNow ^ dynamicFingerprintNow) * 0x100000001b3ull;
 
-    // 上一次重建曾因槽位耗尽剔除过段（列表比 map 短）⇒ 不缓存，下一帧继续重试，
-    // 与"每次重建都会重新尝试 ensureSectionVertexAddressSlot"的原语义一致。
-    const bool cachedSectionListTruncated =
-        orderedSections.size() != s_orderedSectionsCount;
-
     const bool terrainUnchanged =
         s_sectionRoleCacheEnabled &&
         !cachedSectionListTruncated &&
+        !s_orderedHadSlotFailure &&
         sectionRevisionNow == s_orderedSectionsRevision &&
         terrainCountNow == s_orderedTerrainCount &&
         terrainFingerprintNow == s_orderedTerrainFingerprint;
@@ -2071,8 +2480,7 @@ bool rebuildWorldGeometry(
                 orderedSections.end(),
                 [](const RTSectionAS* section)
                 {
-                    return (section->sectionKey & SPATIAL_SECTION_KEY_MASK) ==
-                           ENTITY_RT_SPATIAL_KEY;
+                    return isDynamicSpatialKey(section->sectionKey);
                 }
             ),
             orderedSections.end()
@@ -2104,6 +2512,7 @@ bool rebuildWorldGeometry(
         {
             if(!ensureSectionVertexAddressSlot(*section))
             {
+                s_orderedHadSlotFailure = true;
                 continue;
             }
 
@@ -2132,26 +2541,46 @@ bool rebuildWorldGeometry(
     }
     else
     {
+    s_orderedHadSlotFailure = false;
     s_orderedSectionsRevision = sectionRevisionNow;
-    s_orderedSectionsCount = g_sectionBLAS.size();
+    s_cachedTerrainBlasSerial = g_terrainBlasMutationSerial;
+    s_cachedOrderedTerrainValid = true;
     s_orderedSectionsFingerprint = sectionSetFingerprintNow;
     s_orderedTerrainCount = terrainCountNow;
     s_orderedTerrainFingerprint = terrainFingerprintNow;
     s_orderedDynamicCount = dynamicCountNow;
     s_orderedDynamicFingerprint = dynamicFingerprintNow;
 
-    orderedSections.clear();
+    if(s_orderedKeyPtrScratch.size() != g_sectionBLAS.size())
+    {
+        s_orderedKeyPtrScratch.clear();
+        s_orderedKeyPtrScratch.reserve(g_sectionBLAS.size());
+        for(auto& entry : g_sectionBLAS)
+        {
+            s_orderedKeyPtrScratch.emplace_back(entry.first, &entry.second);
+        }
+    }
 
-    orderedSections.reserve(
-        g_sectionBLAS.size()
+    std::sort(
+        s_orderedKeyPtrScratch.begin(),
+        s_orderedKeyPtrScratch.end(),
+        [](const std::pair<uint64_t, RTSectionAS*>& a,
+           const std::pair<uint64_t, RTSectionAS*>& b)
+        {
+            return a.first < b.first;
+        }
     );
 
-    for(auto& entry : g_sectionBLAS)
+    orderedSections.clear();
+    orderedSections.reserve(s_orderedKeyPtrScratch.size());
+
+    for(const auto& kv : s_orderedKeyPtrScratch)
     {
+        RTSectionAS* section = kv.second;
         if(
-            entry.second.blas == VK_NULL_HANDLE ||
-            entry.second.blasAddress == 0 ||
-            entry.second.vertexAddress == 0
+            section->blas == VK_NULL_HANDLE ||
+            section->blasAddress == 0 ||
+            section->vertexAddress == 0
         )
         {
             throw std::runtime_error(
@@ -2159,44 +2588,17 @@ bool rebuildWorldGeometry(
             );
         }
 
+        if(!ensureSectionVertexAddressSlot(*section))
+        {
+            s_orderedHadSlotFailure = true;
+            continue;
+        }
 
-        orderedSections.push_back(
-            &entry.second
-        );
+        writeSectionRoleSlot(*section);
+        orderedSections.push_back(section);
     }
 
-
-        std::sort(
-            orderedSections.begin(),
-            orderedSections.end(),
-            [](
-                const RTSectionAS* a,
-                const RTSectionAS* b
-            )
-            {
-                return
-                    a->sectionKey <
-                    b->sectionKey;
-            }
-        );
-
-
-        for(auto it = orderedSections.begin(); it != orderedSections.end(); )
-        {
-            RTSectionAS* section = *it;
-
-            if(!ensureSectionVertexAddressSlot(*section))
-            {
-                it = orderedSections.erase(it);
-                continue;
-            }
-
-            writeSectionRoleSlot(
-                *section
-            );
-
-            ++it;
-        }
+    s_orderedSectionsCount = orderedSections.size();
 
 
         static bool s_lodCoverageClearedWhenEmpty = false;
@@ -2912,6 +3314,14 @@ bool rebuildWorldGeometry(
                 if(victims.count(
                        it->second.sectionKey & SPATIAL_SECTION_KEY_MASK) != 0u)
                 {
+                    if(isDynamicSpatialKey(it->first))
+                    {
+                        s_trackedDynamicBlasKeys.erase(it->first);
+                    }
+                    else
+                    {
+                        ++g_terrainBlasMutationSerial;
+                    }
                     retireSectionAS(it->second);
                     it = g_sectionBLAS.erase(it);
                 }
@@ -2919,6 +3329,10 @@ bool rebuildWorldGeometry(
                 {
                     ++it;
                 }
+            }
+            if(!victims.empty())
+            {
+                s_cachedTerrainInstancesValid = false;
             }
 
             for(const uint64_t spatialKey : victims)
@@ -3126,18 +3540,73 @@ bool rebuildWorldGeometry(
         const float diagCenterY = diagUbo ? diagUbo->playerY : 0.0f;
         const bool entityInstancesEmpty = g_entityMeshInstances.empty();
 
-        for(
-            uint32_t instanceIndex = 0;
-            instanceIndex <
-                static_cast<uint32_t>(
-                    orderedSections.size()
-                );
-            ++instanceIndex
-        )
+        uint64_t terrainCullFingerprint = 0xcbf29ce484222325ull;
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(tlasCullModeValue));
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(cullDistanceLane));
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(cullMarginLane));
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, cullKeepBoxEnabled ? 1ull : 0ull);
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(cullNearGuardBlocks));
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(visCullMode));
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, cullViewFrustumActive ? 1ull : 0ull);
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, cullCasterFrustumActive ? 1ull : 0ull);
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, cullPrimaryMaskActive ? 1ull : 0ull);
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(diagCullLimit));
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, g_dhRasterLodEnabled ? 1ull : 0ull);
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(g_dhFarFieldMode));
+        if(visCullMode > 0)
         {
-            const RTSectionAS& section =
-                *orderedSections[instanceIndex];
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, s_visibleSectionKeysLocal.size());
+            for(const uint64_t vk : s_visibleSectionKeysLocal)
+            {
+                terrainCullFingerprint = mixU64(terrainCullFingerprint, vk);
+            }
+        }
+        if(cullKeepBoxEnabled && s_sunShadowKeepValid)
+        {
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, 1ull);
+            for(int axis = 0; axis < 3; ++axis)
+            {
+                terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(s_sunShadowKeepCenter[axis]));
+                for(int j = 0; j < 3; ++j)
+                {
+                    terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(s_sunShadowKeepBasis[axis][j]));
+                }
+            }
+        }
+        if((cullPrimaryMaskActive || cullViewFrustumActive) && s_tlasFrustumPlanesValid)
+        {
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, 2ull);
+            for(int p = 0; p < 5; ++p)
+            {
+                for(int k = 0; k < 4; ++k)
+                {
+                    terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(s_tlasFrustumPlanes[p][k]));
+                }
+            }
+        }
+        if(cullCasterFrustumActive)
+        {
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(s_casterPlaneCount));
+            for(int p = 0; p < s_casterPlaneCount; ++p)
+            {
+                for(int k = 0; k < 4; ++k)
+                {
+                    terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(s_casterPlanes[p][k]));
+                }
+            }
+        }
+        if(cullDistanceActive || cullNearGuardBlocks > 0.0f)
+        {
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(diagCenterX));
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(diagCenterY));
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(diagCenterZ));
+        }
 
+        auto emitSectionInstances =
+            [&](const RTSectionAS& section,
+                std::vector<VkAccelerationStructureInstanceKHR>& outInstances,
+                uint32_t& outWaterCount)
+        {
             float diagDistance = 0.0f;
 
             bool primaryMaskCull = false;
@@ -3261,7 +3730,7 @@ bool rebuildWorldGeometry(
                    diagDistance > static_cast<float>(diagCullLimit))
                 {
                     diagCulledCount += 1;
-                    continue;
+                    return;
                 }
 
                 if(diagWorldHeightSection && !sunShadowKeepsSection &&
@@ -3304,7 +3773,7 @@ bool rebuildWorldGeometry(
                             diagFrustumCulled += 1;
                         }
 
-                        continue;
+                        return;
                     }
                 }
             }
@@ -3326,17 +3795,11 @@ bool rebuildWorldGeometry(
                 section.sectionKey &
                 SPATIAL_SECTION_KEY_MASK;
 
-            // ===================================================================
-            // 2026-11-19 rasterLod（挂载点③，原规格行号 WorldGeometry.cpp:3210）：
-            // DH 键不进 TLAS —— 远场由 dh_lod_raster.comp 光栅投影接管，主射线
-            // miss 的像素由 K1 mode=14 从光栅 color/depth 图合成。与上面视锥
-            // 剔除的 continue 同款；旗标关闭时不进本分支，与改前逐位一致。
-            // ===================================================================
             if(g_dhRasterLodEnabled &&
                isDhLodSpatialKey(instanceSpatialKey))
             {
                 ++g_dhLodRasterTlasSkips;
-                continue;
+                return;
             }
 
             if(g_dhFarFieldMode > 0.5f &&
@@ -3360,9 +3823,6 @@ bool rebuildWorldGeometry(
                 instance.mask = 0x02;
             }
 
-            // 2026-11-26：第一人称手部（见 SECTION_AS_CLASS_HAND 的说明）。
-            // 0x20 = 只被主相机射线（0x21）命中，所有次级射线（0xcf）与动态光（0xcd）都排除它
-            // ⇒ 手能看见、但不在世界里投影或遮光。
             if(geometryClass == SECTION_AS_CLASS_HAND)
             {
                 instance.mask = 0x20u;
@@ -3379,9 +3839,6 @@ bool rebuildWorldGeometry(
                 s_cullPrimaryMaskedCount += 1;
             }
 
-            // 2026-11-26 (Batch V, Feature 4): Reserve bit 4 (0x10) exclusively for the paired
-            // solid-cube leaves instance used by volumetric light / fog queries.
-            // Reserve bit 5 (0x20) exclusively for SECTION_AS_CLASS_HAND.
             if(geometryClass != SECTION_AS_CLASS_HAND)
             {
                 instance.mask &= static_cast<uint8_t>(~0x30u);
@@ -3407,7 +3864,7 @@ bool rebuildWorldGeometry(
             {
                 instance.instanceShaderBindingTableRecordOffset =
                     SBT_RECORD_WATER;
-                ++activeWaterSectionCount;
+                ++outWaterCount;
             }
             else if(geometryClass == SECTION_AS_CLASS_ENTITY)
             {
@@ -3441,8 +3898,6 @@ bool rebuildWorldGeometry(
 
             const bool ommGeometry = section.hasOpacityMicromap;
 
-            // 2026-11-22 (Batch 2): Voxy/DH LOD sections use SECTION_AS_CLASS_OPAQUE
-            // but MUST enter rahit for lodHitIsRedundant(); force non-opaque on LOD only.
             static constexpr bool kTLAS_LOD_FORCE_NO_OPAQUE = true;
             const bool forceNoOpaque =
                 (!opaqueGeometry && !ommGeometry) ||
@@ -3468,7 +3923,7 @@ bool rebuildWorldGeometry(
 
             if(geometryClass == SECTION_AS_CLASS_OMM_LEAVES)
             {
-                instances.push_back(instance);
+                outInstances.push_back(instance);
                 VkAccelerationStructureInstanceKHR solidLeavesInstance = instance;
                 solidLeavesInstance.mask = 0x10u;
                 solidLeavesInstance.instanceShaderBindingTableRecordOffset =
@@ -3479,14 +3934,10 @@ bool rebuildWorldGeometry(
                     (section.hasOpacityMicromap
                         ? VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_EXT
                         : 0u);
-                instances.push_back(solidLeavesInstance);
-                continue;
+                outInstances.push_back(solidLeavesInstance);
+                return;
             }
 
-
-            // 2026-11-12 实例化第 2 步：该 mesh 若登记了 N 组变换，就发 N 个实例
-            // （共享同一个 BLAS / vertexAddressSlot，只是实例矩阵不同）。
-            // 命中着色器已用 gl_ObjectToWorldEXT 把局部顶点变回世界（第 1 步）。
             const auto instanceIt = entityInstancesEmpty
                 ? g_entityMeshInstances.end()
                 : g_entityMeshInstances.find(section.sectionKey);
@@ -3528,15 +3979,98 @@ bool rebuildWorldGeometry(
                     placed.transform.matrix[2][2] = m[10];
                     placed.transform.matrix[2][3] = m[11];
 
-                    instances.push_back(placed);
+                    outInstances.push_back(placed);
                 }
             }
             else
             {
-                instances.push_back(
-                    instance
-                );
+                outInstances.push_back(instance);
             }
+        };
+
+        const bool canReuseTerrainInstances =
+            s_cachedTerrainInstancesValid &&
+            !forceReset &&
+            !s_orderedHadSlotFailure &&
+            entityInstancesEmpty &&
+            g_terrainBlasMutationSerial == s_cachedTerrainInstBlasSerial &&
+            terrainCullFingerprint == s_cachedTerrainInstCullFp &&
+            !orderedSections.empty();
+
+        if(canReuseTerrainInstances)
+        {
+            ++s_terrainInstCacheHits;
+            s_dynamicInstancesScratch.clear();
+            uint32_t dynWaterCount = 0u;
+            for(const RTSectionAS* dynSection : s_dynamicSectionsScratch)
+            {
+                emitSectionInstances(*dynSection, s_dynamicInstancesScratch, dynWaterCount);
+            }
+            instances.reserve(
+                s_cachedTerrainInstances.size() + s_dynamicInstancesScratch.size()
+            );
+            instances.assign(
+                s_cachedTerrainInstances.begin(),
+                s_cachedTerrainInstances.end()
+            );
+            instances.insert(
+                instances.end(),
+                s_dynamicInstancesScratch.begin(),
+                s_dynamicInstancesScratch.end()
+            );
+            activeWaterSectionCount = s_cachedTerrainWaterCount + dynWaterCount;
+        }
+        else if(!entityInstancesEmpty)
+        {
+            ++s_terrainInstCacheMisses;
+            s_cachedTerrainInstancesValid = false;
+            for(const RTSectionAS* section : orderedSections)
+            {
+                emitSectionInstances(*section, instances, activeWaterSectionCount);
+            }
+            std::sort(instances.begin(), instances.end(), canonicalInstanceLess);
+        }
+        else
+        {
+            ++s_terrainInstCacheMisses;
+            s_cachedTerrainInstances.clear();
+            s_dynamicInstancesScratch.clear();
+            s_cachedTerrainWaterCount = 0u;
+            uint32_t dynWaterCount = 0u;
+            for(const RTSectionAS* section : orderedSections)
+            {
+                const bool isDynSection =
+                    isDynamicSpatialKey(section->sectionKey);
+                if(isDynSection)
+                {
+                    emitSectionInstances(*section, s_dynamicInstancesScratch, dynWaterCount);
+                }
+                else
+                {
+                    emitSectionInstances(*section, s_cachedTerrainInstances, s_cachedTerrainWaterCount);
+                }
+            }
+            std::sort(
+                s_cachedTerrainInstances.begin(),
+                s_cachedTerrainInstances.end(),
+                canonicalInstanceLess
+            );
+            instances.reserve(
+                s_cachedTerrainInstances.size() + s_dynamicInstancesScratch.size()
+            );
+            instances.assign(
+                s_cachedTerrainInstances.begin(),
+                s_cachedTerrainInstances.end()
+            );
+            instances.insert(
+                instances.end(),
+                s_dynamicInstancesScratch.begin(),
+                s_dynamicInstancesScratch.end()
+            );
+            activeWaterSectionCount = s_cachedTerrainWaterCount + dynWaterCount;
+            s_cachedTerrainInstBlasSerial = g_terrainBlasMutationSerial;
+            s_cachedTerrainInstCullFp = terrainCullFingerprint;
+            s_cachedTerrainInstancesValid = !s_orderedHadSlotFailure;
         }
 
         const auto diagNow = std::chrono::steady_clock::now();
@@ -3625,39 +4159,6 @@ bool rebuildWorldGeometry(
     const VkAccelerationStructureKHR tlasHandleAtEntry = g_tlas;
     static std::vector<VkAccelerationStructureInstanceKHR> s_tlasInstancesShadow;
 
-    // 2026-10-17：把实例列表排成**规范顺序**，让下面的 memcmp 变成"集合比较"。
-    //
-    // 依据（`ORION_TLAS_DELTA=1` 实测 1881 条差量）：63% 的"变化"是**尺寸不变、内容变了**，
-    // posDiff 中位 3 但 p90=1025、最大 1518 —— 即同一批实例被重排。memcmp 对顺序敏感，
-    // 于是每帧都判"变了" ⇒ TLAS 每帧重建 ⇒ 阴影/间接光反复微调，表现为"光源时不时闪一下"。
-    // 排序后：集合不变 ⇒ tlasInstancesUnchanged=true ⇒ 跳过重建（既治闪，也省下每帧 AS 重建）。
-    // 排序键按"每个实例自身携带的字段"，所以 SBT offset/mask 仍跟着各自实例，映射关系不变。
-    std::sort(
-        instances.begin(),
-        instances.end(),
-        [](const VkAccelerationStructureInstanceKHR& a,
-           const VkAccelerationStructureInstanceKHR& b)
-        {
-            if(a.accelerationStructureReference != b.accelerationStructureReference)
-            {
-                return a.accelerationStructureReference < b.accelerationStructureReference;
-            }
-
-            if(a.instanceCustomIndex != b.instanceCustomIndex)
-            {
-                return a.instanceCustomIndex < b.instanceCustomIndex;
-            }
-
-            if(a.mask != b.mask)
-            {
-                return a.mask < b.mask;
-            }
-
-            return a.instanceShaderBindingTableRecordOffset <
-                   b.instanceShaderBindingTableRecordOffset;
-        }
-    );
-
     bool tlasInstancesUnchanged =
         tlasHandleAtEntry != VK_NULL_HANDLE &&
         sectionsNeedingBuild.empty() &&
@@ -3710,7 +4211,8 @@ bool rebuildWorldGeometry(
     static const bool s_tlasUpdateEnabled = []()
     {
         const char* raw = std::getenv("ORION_TLAS_UPDATE");
-        return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+        // Batch AL-1: default ON (rollback via ORION_TLAS_UPDATE=0).
+        return raw == nullptr || raw[0] != '0';
     }();
 
     // 已带 ALLOW_UPDATE_BIT 构建的 TLAS 句柄；句柄不同（首建 / park / 重建 /
@@ -3792,6 +4294,18 @@ bool rebuildWorldGeometry(
 
         g_tlasInstancesCapacity =
             instanceBytes;
+
+        check(
+            vkMapMemory(
+                g_device,
+                g_tlasInstancesMemory,
+                0,
+                VK_WHOLE_SIZE,
+                0,
+                &g_tlasInstancesMapped
+            ),
+            "persistently map multi-Section TLAS instance buffer failed"
+        );
 
         g_tlasInstancesAddress =
             getBufferDeviceAddress(
@@ -4005,12 +4519,44 @@ bool rebuildWorldGeometry(
         {
             // 保守项：规范对 UPDATE 下更换 BLAS 引用存在不确定性，逐项比对
             // accelerationStructureReference，任一变化一律回落 BUILD，不赌。
+            auto isSameDynamicRingAddress = [&](uint64_t a, uint64_t b) -> bool
+            {
+                if(a == 0ull || b == 0ull)
+                {
+                    return false;
+                }
+                for(const RTSectionAS* dynSec : s_dynamicSectionsScratch)
+                {
+                    if(dynSec == nullptr || !dynSec->hasDynamicRing)
+                    {
+                        continue;
+                    }
+                    bool foundA = false;
+                    bool foundB = false;
+                    for(uint32_t s = 0u; s < DYNAMIC_BLAS_RING_SLOTS; ++s)
+                    {
+                        const uint64_t addr =
+                            static_cast<uint64_t>(dynSec->dynamicRing[s].blasAddress);
+                        if(addr == a) foundA = true;
+                        if(addr == b) foundB = true;
+                    }
+                    if(foundA && foundB)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
             bool referencesStable = true;
 
             for(size_t i = 0u; i < instances.size(); ++i)
             {
-                if(s_tlasInstancesShadow[i].accelerationStructureReference !=
-                   instances[i].accelerationStructureReference)
+                const uint64_t prevRef =
+                    static_cast<uint64_t>(s_tlasInstancesShadow[i].accelerationStructureReference);
+                const uint64_t curRef =
+                    static_cast<uint64_t>(instances[i].accelerationStructureReference);
+                if(prevRef != curRef && !isSameDynamicRingAddress(prevRef, curRef))
                 {
                     referencesStable = false;
                     break;
@@ -4106,7 +4652,11 @@ bool rebuildWorldGeometry(
             for(size_t i = 0u; i < liveSectionsToBuild.size(); ++i)
             {
                 const RTSectionAS* sec = liveSectionsToBuild[i];
-                VkDeviceSize req = sec->pendingRefit ? sec->updateScratchSize : sec->buildScratchSize;
+                const bool willUpdate =
+                    sec->pendingRefit &&
+                    (!sec->hasDynamicRing ||
+                     sec->dynamicRing[sec->refitSrcDynamicSlot].everBuilt);
+                VkDeviceSize req = willUpdate ? sec->updateScratchSize : sec->buildScratchSize;
                 if(req == 0u)
                 {
                     req = std::max(sec->buildScratchSize, sec->updateScratchSize);
@@ -4256,7 +4806,9 @@ bool rebuildWorldGeometry(
     bool anyPendingRefit = false;
     for(const RTSectionAS* section : sectionsNeedingBuild)
     {
-        if(section != nullptr && section->pendingRefit)
+        if(section != nullptr &&
+           !section->hasDynamicRing &&
+           (section->pendingRefit || section->pendingInPlaceRebuild))
         {
             anyPendingRefit = true;
             break;
@@ -4414,6 +4966,35 @@ bool rebuildWorldGeometry(
         VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 
 
+    GeomBlasDiagMeta blasDiagMeta{};
+    blasDiagMeta.sectionCount = static_cast<uint32_t>(liveSectionsToBuild.size());
+    for(const RTSectionAS* sec : liveSectionsToBuild)
+    {
+        if(sec == nullptr) continue;
+        const bool isUpd =
+            sec->pendingRefit &&
+            (!sec->hasDynamicRing ||
+             sec->dynamicRing[sec->refitSrcDynamicSlot % DYNAMIC_BLAS_RING_SLOTS].everBuilt);
+        if(isUpd)
+        {
+            ++blasDiagMeta.updateCount;
+        }
+        else
+        {
+            ++blasDiagMeta.buildCount;
+        }
+        blasDiagMeta.totalTris += sec->triangleCount;
+        if(sec->triangleCount >= blasDiagMeta.topTris)
+        {
+            blasDiagMeta.topKey = sec->sectionKey;
+            blasDiagMeta.topTris = sec->triangleCount;
+            blasDiagMeta.topActiveTris = sec->activeTriangleCount;
+            blasDiagMeta.topIsUpdate = isUpd;
+            blasDiagMeta.topDynamicRing = sec->hasDynamicRing;
+        }
+    }
+
+    const auto rtxRecBlasStart = std::chrono::steady_clock::now();
     for(const BlasBuildWave& wave : blasBuildWaves)
     {
         const size_t waveCount = wave.end - wave.begin;
@@ -4454,6 +5035,7 @@ bool rebuildWorldGeometry(
             );
         }
     }
+    const auto rtxRecAfterBlas = std::chrono::steady_clock::now();
 
     std::vector<BlasCompactedAddressRemap> blasCompactedRemaps;
     if(recordPendingBlasCompactions(
@@ -4498,7 +5080,9 @@ bool rebuildWorldGeometry(
         tlasInstancesUnchanged = false;
         tlasCanUpdate = false;
         tlasUpdateRejectReason = "blas compacted";
+        s_cachedTerrainInstancesValid = false;
     }
+    const auto rtxRecAfterCompact = std::chrono::steady_clock::now();
 
 
     markGeomGpuTimestamp(cmd, geomTsSlot, 2u);
@@ -4566,6 +5150,26 @@ bool rebuildWorldGeometry(
             }
         }
 
+        VkMemoryBarrier tlasWarBarrier{
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER
+        };
+        tlasWarBarrier.srcAccessMask =
+            VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        tlasWarBarrier.dstAccessMask =
+            VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            0u,
+            1u,
+            &tlasWarBarrier,
+            0u,
+            nullptr,
+            0u,
+            nullptr
+        );
+
         cmdBuild(
             cmd,
             1,
@@ -4574,7 +5178,33 @@ bool rebuildWorldGeometry(
         );
     }
 
+    // Publish this batch's AS writes to later rendering submissions on g_queue.
+    // Queue submission order alone is not a memory dependency.  Keep this
+    // outside the TLAS-build branch: unchanged instances can still reference
+    // BLASes updated in place above.  Compute ray queries also read these ASes.
+    VkMemoryBarrier asPublishBarrier{
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER
+    };
+    asPublishBarrier.srcAccessMask =
+        VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    asPublishBarrier.dstAccessMask =
+        VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u,
+        1u,
+        &asPublishBarrier,
+        0u,
+        nullptr,
+        0u,
+        nullptr
+    );
+
     RTXMarkPhase("tlas:built");
+    const auto rtxRecAfterTlas = std::chrono::steady_clock::now();
 
     markGeomGpuTimestamp(cmd, geomTsSlot, 3u);
 
@@ -4689,32 +5319,42 @@ bool rebuildWorldGeometry(
 
     if(!tlasInstancesUnchanged)
     {
-        void* mappedInstances = nullptr;
+        const size_t copyBytes = static_cast<size_t>(tlasPrimitiveCount) * TLAS_INSTANCE_STRIDE;
+        if(g_tlasInstancesMapped != nullptr)
+        {
+            std::memcpy(
+                g_tlasInstancesMapped,
+                instances.data(),
+                copyBytes
+            );
+        }
+        else
+        {
+            void* mappedInstances = nullptr;
 
-        check(
-            vkMapMemory(
+            check(
+                vkMapMemory(
+                    g_device,
+                    g_tlasInstancesMemory,
+                    0,
+                    instanceBytes,
+                    0,
+                    &mappedInstances
+                ),
+                "map multi-Section TLAS instance buffer failed"
+            );
+
+            std::memcpy(
+                mappedInstances,
+                instances.data(),
+                copyBytes
+            );
+
+            vkUnmapMemory(
                 g_device,
-                g_tlasInstancesMemory,
-                0,
-                instanceBytes,
-                0,
-                &mappedInstances
-            ),
-            "map multi-Section TLAS instance buffer failed"
-        );
-
-
-        std::memcpy(
-            mappedInstances,
-            instances.data(),
-            static_cast<size_t>(tlasPrimitiveCount) * TLAS_INSTANCE_STRIDE
-        );
-
-
-        vkUnmapMemory(
-            g_device,
-            g_tlasInstancesMemory
-        );
+                g_tlasInstancesMemory
+            );
+        }
     }
 
 
@@ -4746,7 +5386,7 @@ bool rebuildWorldGeometry(
         "submit Section BLAS/TLAS build failed"
     );
 
-    commitGeomGpuTimestamp(geomTsSlot, g_perfL10FrameSerial);
+    commitGeomGpuTimestamp(geomTsSlot, g_perfL10FrameSerial, blasDiagMeta);
 
     rtxTailAfterSubmit = std::chrono::steady_clock::now();
 
@@ -5156,6 +5796,14 @@ bool rebuildWorldGeometry(
                     rtxSegMs(rtxPreCmdAfterTlas, rtxTailBeforeCommandRecord)) +
                 " record=" + std::to_string(
                     rtxSegMs(rtxTailBeforeCommandRecord, rtxTailAfterCommandRecord)) +
+                " recBlas=" + std::to_string(
+                    rtxSegMs(rtxRecBlasStart, rtxRecAfterBlas)) +
+                " recCompact=" + std::to_string(
+                    rtxSegMs(rtxRecAfterBlas, rtxRecAfterCompact)) +
+                " recTlas=" + std::to_string(
+                    rtxSegMs(rtxRecAfterCompact, rtxRecAfterTlas)) +
+                " recEnd=" + std::to_string(
+                    rtxSegMs(rtxRecAfterTlas, rtxTailAfterCommandRecord)) +
                 " waits=" + std::to_string(
                     rtxSegMs(rtxTailAfterCommandRecord, rtxTailAfterFenceWait)) +
                 " submit=" + std::to_string(

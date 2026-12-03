@@ -164,6 +164,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endParticleFrame(
             cached.swap(g_particleFrameVertices);
             g_particleFrameVertices.clear();
         }
+        g_dirtyDynamicClassKeys.insert(PARTICLE_RT_LAYER_KEY);
     }
 
     if(requestDynamicRTASRebuild(changed))

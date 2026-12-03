@@ -251,3 +251,11 @@
     //         material_resolve + rt_test.rahit（植物）。水 FFT compute 无 cam UBO，
     //         风向走 push constant（Water.cpp waterFftDispatch）。
     vec4 windParams;
+
+    // ── atmoParams0 / atmoParams1 / atmoParams2 ──（2026-12-01 全物理 Hillaire 2020 大气重写）
+    // atmoParams0: x=rayleighScale, y=mieDensityScale, z=mieAnisotropy(g), w=ozoneScale
+    // atmoParams1: x=multiScatterScale, y=aerialPerspectiveScale, z=nightAirglowScale, w=sunIrradianceTOA(5.04)
+    // atmoParams2: x=mieAbsorptionRatio(0.111111), y=groundAlbedo(0.10), z=moonIrradianceTOA(0.12), w=validFlag(1.0)
+    vec4 atmoParams0;
+    vec4 atmoParams1;
+    vec4 atmoParams2;

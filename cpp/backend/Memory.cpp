@@ -78,6 +78,26 @@ uint32_t findHostUploadMemoryType(VkPhysicalDevice pd,uint32_t filter,VkMemoryPr
         vkGetPhysicalDeviceMemoryProperties(pd,&mp);
     }
 
+    const VkMemoryPropertyFlags cachedProps =
+        props | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for(uint32_t i=0;i<mp.memoryTypeCount;i++)
+    {
+        if((filter&(1u<<i))==0u)
+        {
+            continue;
+        }
+        if((mp.memoryTypes[i].propertyFlags&cachedProps)!=cachedProps)
+        {
+            continue;
+        }
+        if((mp.memoryHeaps[mp.memoryTypes[i].heapIndex].flags&
+            VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)!=0u)
+        {
+            continue;
+        }
+        return i;
+    }
+
     for(uint32_t i=0;i<mp.memoryTypeCount;i++)
     {
         if((filter&(1u<<i))==0u)
@@ -399,48 +419,72 @@ extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPostProcessingParams(
     JNIEnv* env, jclass, jfloatArray params)
 {
+    // ============================================================================
+    // 显示后处理设置（2026-11-29 重写）。lane 表与 RTXSettingsScreen.applyAllSettings
+    // 的发送顺序逐项对应，**只放后处理旋钮**；TLAS 剔除 / 镜像弹射次数属光追侧，
+    // 走独立的 setRayTracingCullParams。
+    //
+    //  lane  名称                 范围              落点（atomic）
+    //   0    tonemapMode          0..6（取整）       g_postTonemapMode
+    //   1    exposureStrength     0..1               g_postExposureStrength（AE 幅度）
+    //   2    contrast             0.5..2             g_postContrast
+    //   3    saturation           0..2               g_postSaturation
+    //   4    gamma                1.6..2.8           g_postGamma
+    //   5    bloomStrength        0..2               g_postBloomStrength
+    //   6    gainR                0.25..2.5          g_postGainR
+    //   7    gainG                0.25..2.5          g_postGainG
+    //   8    gainB                0.25..2.5          g_postGainB
+    //   9    sharpenStrength      0..1               g_postSharpenStrength
+    //  10    colorKelvin          2000..15000        g_colorManageKelvin
+    //  11    colorTint            -1..1              g_colorManageTint
+    //  12    hdrReferenceWhite    80..500            g_hdrReferenceWhiteNits
+    //  13    hdrPeakNits          400..4000          g_hdrPeakNits
+    //  14    gamutCompress        0..1               g_gamutCompress
+    //  15    ditherScale          0..2               g_postDitherScale
+    //
+    // 缺省值 = 出厂零影响（6500 K / tint 0 单位阵、白平衡关闭、抖动 1.0）。
+    // ============================================================================
+    constexpr jsize kLaneCount = 16;
     const jsize paramCount = params != nullptr ? env->GetArrayLength(params) : 0;
-    if(paramCount < 7) return JNI_FALSE;
-    jfloat values[12] = {};
-    env->GetFloatArrayRegion(params, 0, std::min<jsize>(paramCount, 12), values);
-    for(int i = 0; i < std::min<jsize>(paramCount, 12); ++i)
+    if(paramCount < 5) return JNI_FALSE;
+    jfloat v[kLaneCount] = {};
+    const jsize n = std::min<jsize>(paramCount, kLaneCount);
+    env->GetFloatArrayRegion(params, 0, n, v);
+    for(jsize i = 0; i < n; ++i)
     {
-        if(!std::isfinite(static_cast<float>(values[i]))) return JNI_FALSE;
+        if(!std::isfinite(static_cast<float>(v[i]))) return JNI_FALSE;
     }
+    auto lane = [&](jsize i, float def) { return paramCount > i ? static_cast<float>(v[i]) : def; };
+    auto clampf = [](float x, float lo, float hi) { return std::min(std::max(x, lo), hi); };
+
     g_postTonemapMode.store(
-        std::min(std::max(static_cast<int>(values[0] + 0.5f), 0), 6));
-    g_postExposureStrength.store(
-        std::min(std::max(static_cast<float>(values[1]), 0.0f), 1.0f));
-    g_postContrast.store(
-        std::min(std::max(static_cast<float>(values[2]), 0.5f), 2.0f));
-    g_postSaturation.store(
-        std::min(std::max(static_cast<float>(values[3]), 0.0f), 2.0f));
-    g_postGamma.store(
-        std::min(std::max(static_cast<float>(values[4]), 1.6f), 2.8f));
-    g_mirrorBounceCount.store(
-        std::min(std::max(static_cast<int>(values[5] + 0.5f), 1), 8));
-    g_tlasCullDistance.store(
-        std::min(std::max(static_cast<int>(values[6] + 0.5f), 0), 512));
-    g_tlasFrustumCullMargin.store(
-        paramCount >= 8
-            ? std::min(std::max(static_cast<int>(values[7] + 0.5f), 0), 256)
-            : 0);
-    g_postBloomStrength.store(
-        paramCount >= 9
-            ? std::min(std::max(static_cast<float>(values[8]), 0.0f), 2.0f)
-            : 0.0f);
-    g_postGainR.store(
-        paramCount >= 12
-            ? std::min(std::max(static_cast<float>(values[9]), 0.25f), 2.5f)
-            : 1.0f);
-    g_postGainG.store(
-        paramCount >= 12
-            ? std::min(std::max(static_cast<float>(values[10]), 0.25f), 2.5f)
-            : 1.0f);
-    g_postGainB.store(
-        paramCount >= 12
-            ? std::min(std::max(static_cast<float>(values[11]), 0.25f), 2.5f)
-            : 1.0f);
+        std::min(std::max(static_cast<int>(lane(0, 6.0f) + 0.5f), 0), 6));
+    g_postExposureStrength.store(clampf(lane(1, 1.0f), 0.0f, 1.0f));
+    g_postContrast.store(clampf(lane(2, 1.0f), 0.5f, 2.0f));
+    g_postSaturation.store(clampf(lane(3, 1.0f), 0.0f, 2.0f));
+    g_postGamma.store(clampf(lane(4, 2.2f), 1.6f, 2.8f));
+    g_postBloomStrength.store(clampf(lane(5, 0.0f), 0.0f, 2.0f));
+    g_postGainR.store(clampf(lane(6, 1.0f), 0.25f, 2.5f));
+    g_postGainG.store(clampf(lane(7, 1.0f), 0.25f, 2.5f));
+    g_postGainB.store(clampf(lane(8, 1.0f), 0.25f, 2.5f));
+    g_postSharpenStrength.store(clampf(lane(9, 0.2f), 0.0f, 1.0f));
+    g_colorManageKelvin.store(clampf(lane(10, 6500.0f), 2000.0f, 15000.0f));
+    g_colorManageTint.store(clampf(lane(11, 0.0f), -1.0f, 1.0f));
+    g_hdrReferenceWhiteNits.store(clampf(lane(12, 203.0f), 80.0f, 500.0f));
+    g_hdrPeakNits.store(clampf(lane(13, 1000.0f), 400.0f, 4000.0f));
+    g_gamutCompress.store(clampf(lane(14, 0.0f), 0.0f, 1.0f));
+    g_postDitherScale.store(clampf(lane(15, 1.0f), 0.0f, 2.0f));
+    return JNI_TRUE;
+}
+
+// 光追侧剔除参数（与后处理分离）：镜像弹射次数 / TLAS 剔除距离 / 视锥余量。
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setRayTracingCullParams(
+    JNIEnv*, jclass, jint mirrorBounceCount, jint tlasCullDistance, jint tlasFrustumCullMargin)
+{
+    g_mirrorBounceCount.store(std::min(std::max(static_cast<int>(mirrorBounceCount), 1), 8));
+    g_tlasCullDistance.store(std::min(std::max(static_cast<int>(tlasCullDistance), 0), 512));
+    g_tlasFrustumCullMargin.store(std::min(std::max(static_cast<int>(tlasFrustumCullMargin), 0), 256));
     return JNI_TRUE;
 }
 
@@ -675,6 +719,7 @@ void createCameraUBO() {
     populateCloudParams(ubo->cloudParams);
     populateSkyParams(ubo->skyParams);
     populateSkyModelParams(ubo->skyModelParams);
+    populateAtmoParams(ubo->atmoParams0, ubo->atmoParams1, ubo->atmoParams2);
     populateMoonParams(ubo->moonParams);
     populateFogMoodParams(ubo->fogMoodParams);
     populateGalaxyParams(ubo->galaxyParams);

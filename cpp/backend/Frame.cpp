@@ -4,6 +4,7 @@
 
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
+#include <filesystem>
 
 // 2026-11-14：卡死探针 —— 当前帧录制阶段（0=帧外 2=几何重建前 3=几何重建后）。
 // 定义放在文件作用域，绝不能插进 `extern "C"` 与 JNIEXPORT 之间（会把函数
@@ -418,6 +419,30 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateCamera(
         std::chrono::duration<float>(
             std::chrono::steady_clock::now() - g_waterWaveEpoch
         ).count();
+    {
+        static float s_prevCloudTimeSeconds = -1.0f;
+        const float cloudDt = (s_prevCloudTimeSeconds >= 0.0f)
+            ? std::clamp(waterWaveTimeSeconds - s_prevCloudTimeSeconds, 0.0f, 0.10f)
+            : 0.0167f;
+        s_prevCloudTimeSeconds = waterWaveTimeSeconds;
+        g_cloudFrameDeltaSec.store(cloudDt, std::memory_order_relaxed);
+    }
+    {
+        float curJx = 0.0f;
+        float curJy = 0.0f;
+        if(g_dlssOutputWidth > g_rtOutputWidth &&
+           g_dlssOutputHeight > g_rtOutputHeight &&
+           (g_dlssRRReady || g_dlssReady))
+        {
+            GetDLSSFrameJitter(
+                static_cast<uint32_t>(std::max(frameCount, 0)),
+                curJx,
+                curJy
+            );
+        }
+        g_cloudCurDlssJitterX.store(curJx, std::memory_order_relaxed);
+        g_cloudCurDlssJitterY.store(curJy, std::memory_order_relaxed);
+    }
     std::memcpy(
         &ubo->padding,
         &waterWaveTimeSeconds,
@@ -515,6 +540,28 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateCamera(
     }
 
     ubo->dhFarFieldLight[0] = g_dhFarFieldMode;
+    // 2026-11-30（天空"远处地形剪影"单帧闪现根因修复）：mode=14（rasterLod）
+    // 在光栅资源未创建时必须强制关 —— binding 96/97 描述符只在
+    // createDhLodRasterResources（g_dhRasterLodEnabled）里写入，旗标关闭时
+    // 这两个槽是**未定义描述符**；而 Java 侧 TerrainTakeover=B 会推 mode=14，
+    // 打破了"rasterLod 关 ⇒ mode≠14"的前提 ⇒ rgen 对 miss 像素采样未定义
+    // 图像，垃圾深度偶尔过 dhLodRasterDepthIsGeometry 门，把描述符槽里陈旧
+    // 句柄所指的另一张渲染目标内容当"远处地形剪影"画进天空（单帧闪现，
+    // 形状随被别名图像逐帧变化）。回退：ORION_DH_RASTER_MODE_UNREADY_SKIP=0。
+    if(g_dhFarFieldMode == 14.0f &&
+       (g_dhLodRasterColorImage == VK_NULL_HANDLE ||
+        g_dhLodRasterDepthImage == VK_NULL_HANDLE))
+    {
+        static const bool dhRasterModeUnreadySkip = []()
+        {
+            const char* raw = std::getenv("ORION_DH_RASTER_MODE_UNREADY_SKIP");
+            return !(raw != nullptr && raw[0] == '0');
+        }();
+        if(dhRasterModeUnreadySkip)
+        {
+            ubo->dhFarFieldLight[0] = -1.0f;
+        }
+    }
     ubo->dhFarFieldLight[1] = g_dhFarFieldStrength;
     ubo->dhFarFieldLight[2] = g_dhFarFieldGain;
     ubo->dhFarFieldLight[3] = g_dhFarFieldVariant;
@@ -927,6 +974,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateCamera(
     populateCloudParams(ubo->cloudParams);
     populateSkyParams(ubo->skyParams);
     populateSkyModelParams(ubo->skyModelParams);
+    populateAtmoParams(ubo->atmoParams0, ubo->atmoParams1, ubo->atmoParams2);
     populateMoonParams(ubo->moonParams);
     populateFogMoodParams(ubo->fogMoodParams);
     ubo->fogMoodParams[2] = underwaterSkyFactor;
@@ -1293,6 +1341,650 @@ static void orionCaptureDeterministicFrameHash()
     vkDestroyBuffer(g_device, buffer, nullptr);
 }
 
+// ============================================================
+// 2026-11-30 天空剪影闪烁探针（诊断用，默认零开销）
+//
+// 目的：判定"远处地形剪影在天空闪烁"伪影到底落在哪一侧——
+//   · 原始 RT 输出（g_rtOutputImage，DLSS 的输入）里就有 ⇒ 输入侧
+//     （TLAS/BLAS/实例竞态等幽灵几何，DLSS 无辜）；
+//   · 原始输出干净 ⇒ DLSS-SR 时域侧（重投影/无效深度处理）。
+// 深度图（g_dlssDepthImage，R32）一并低频采样，用于核对该帧的
+// depth 是否也出现幽灵几何（输入侧时 depth 会同步出现）。
+//
+// 用法：ORION_RT_PROBE=1 启动客户端。游戏内在 run 目录放一个
+// rt_probe_trigger 文件（PowerShell: New-Item run\rt_probe_trigger），
+// 下一帧起连续 ORION_RT_PROBE_FRAMES（默认 300）帧逐帧读回
+// g_rtOutputImage 写入 run\rt_probe\color_<serial>.bin（rgba16f 裸字节），
+// 每 8 帧加写 depth_<serial>.bin（R32 裸字节）。抓完打印
+// [RT-PROBE] done，分析在 _tmp 侧用 Python 完成。
+// 复用 ORION_CAPTURE_HASH 的帧首 one-shot submit + waitIdle 模式。
+// ============================================================
+// ---- RT-PROBE 跨函数共享状态（帧首探针 + trace-done 帧内快照两处使用）----
+static bool s_rtProbeArmed = false;
+static bool s_rtProbeArmDone = false;
+static uint32_t s_rtProbeFramesRemaining = 0u;
+static uint32_t s_rtProbeFramesTotal = 300u;
+static uint32_t s_rtProbePollCount = 0u;
+// 自动模式：无需触发文件，定时开窗（ORION_RT_PROBE_AUTO=1 时启用）。
+static bool s_rtProbeAuto = false;
+static uint32_t s_rtProbeAutoWindows = 0u;
+static uint32_t s_rtProbeAutoMaxWindows = 3u;        // ORION_RT_PROBE_WINDOWS
+static uint32_t s_rtProbeAutoIntervalPolls = 1200u;  // 每 poll=1 帧 ⇒ ~20s(60fps)/5s(230fps)/窗
+static VkBuffer s_rtProbeMidBuffer = VK_NULL_HANDLE;
+static VkDeviceMemory s_rtProbeMidMemory = VK_NULL_HANDLE;
+static void* s_rtProbeMidMapped = nullptr;
+
+// 2026-11-30：帧内快照 —— 在 frame:trace-done（RT 腿之后、全部后期 pass 之前）
+// 把 g_rtOutputImage 拷进常驻 HOST_VISIBLE 缓冲。帧首探针把它作为 mid_<serial>.bin
+// 落盘，与帧末 color_<serial>.bin 对比：坏值已在 mid = RT 侧（K1/compose），
+// 只在帧末 = 后期链（雾 apply / NRD / 远带）。仅探针窗口内零几条屏障+一次 copy。
+static void rtProbeRecordMidFrameCopy(VkCommandBuffer cmd)
+{
+    if(!s_rtProbeArmed || s_rtProbeFramesRemaining == 0u ||
+       cmd == VK_NULL_HANDLE ||
+       g_rtOutputImage == VK_NULL_HANDLE ||
+       g_rtOutputWidth == 0u || g_rtOutputHeight == 0u)
+    {
+        return;
+    }
+
+    if(s_rtProbeMidBuffer == VK_NULL_HANDLE)
+    {
+        const VkDeviceSize midBytes =
+            static_cast<VkDeviceSize>(g_rtOutputWidth) *
+            static_cast<VkDeviceSize>(g_rtOutputHeight) * 8ull;
+
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = midBytes;
+        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        if(vkCreateBuffer(g_device, &bufferInfo, nullptr, &s_rtProbeMidBuffer) !=
+           VK_SUCCESS)
+        {
+            return;
+        }
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(g_device, s_rtProbeMidBuffer, &req);
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.allocationSize = req.size;
+        allocInfo.memoryTypeIndex =
+            findMemoryType(
+                g_physicalDevice,
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if(allocInfo.memoryTypeIndex == 0xFFFFFFFFu)
+        {
+            allocInfo.memoryTypeIndex =
+                findMemoryType(
+                    g_physicalDevice,
+                    req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+
+        if(allocInfo.memoryTypeIndex == 0xFFFFFFFFu ||
+           vkAllocateMemory(g_device, &allocInfo, nullptr,
+               &s_rtProbeMidMemory) != VK_SUCCESS ||
+           vkBindBufferMemory(g_device, s_rtProbeMidBuffer,
+               s_rtProbeMidMemory, 0u) != VK_SUCCESS ||
+           vkMapMemory(g_device, s_rtProbeMidMemory, 0u, VK_WHOLE_SIZE, 0u,
+               &s_rtProbeMidMapped) != VK_SUCCESS)
+        {
+            if(s_rtProbeMidMemory != VK_NULL_HANDLE)
+            {
+                vkFreeMemory(g_device, s_rtProbeMidMemory, nullptr);
+                s_rtProbeMidMemory = VK_NULL_HANDLE;
+            }
+            vkDestroyBuffer(g_device, s_rtProbeMidBuffer, nullptr);
+            s_rtProbeMidBuffer = VK_NULL_HANDLE;
+            s_rtProbeMidMapped = nullptr;
+            return;
+        }
+    }
+
+    VkImageMemoryBarrier toSrc{};
+    toSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toSrc.oldLayout = g_rtOutputLayout;
+    toSrc.newLayout = g_rtOutputLayout;
+    toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toSrc.image = g_rtOutputImage;
+    toSrc.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    toSrc.subresourceRange.levelCount = 1u;
+    toSrc.subresourceRange.layerCount = 1u;
+    toSrc.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &toSrc);
+
+    VkBufferImageCopy region{};
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1u;
+    region.imageExtent.width = g_rtOutputWidth;
+    region.imageExtent.height = g_rtOutputHeight;
+    region.imageExtent.depth = 1u;
+
+    vkCmdCopyImageToBuffer(
+        cmd,
+        g_rtOutputImage,
+        g_rtOutputLayout,
+        s_rtProbeMidBuffer,
+        1u,
+        &region);
+
+    VkImageMemoryBarrier back = toSrc;
+    back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    back.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &back);
+}
+
+static void orionRtProbeFrameStartPoll()
+{
+    static bool armDone = false;
+    static bool& armed = s_rtProbeArmed;
+    static uint32_t& framesRemaining = s_rtProbeFramesRemaining;
+    static uint32_t& framesTotal = s_rtProbeFramesTotal;
+    static uint32_t& pollCount = s_rtProbePollCount;
+
+    if(!armDone)
+    {
+        armDone = true;
+
+        const char* env = std::getenv("ORION_RT_PROBE");
+        armed = env != nullptr && env[0] != '\0' && env[0] != '0';
+
+        const char* envAuto = std::getenv("ORION_RT_PROBE_AUTO");
+        s_rtProbeAuto = armed && envAuto != nullptr && envAuto[0] != '\0' &&
+            envAuto[0] != '0';
+
+        const char* envWindows = std::getenv("ORION_RT_PROBE_WINDOWS");
+        if(envWindows != nullptr && envWindows[0] != '\0')
+        {
+            const long parsedW = std::atol(envWindows);
+            if(parsedW > 0 && parsedW <= 20)
+            {
+                s_rtProbeAutoMaxWindows = static_cast<uint32_t>(parsedW);
+            }
+        }
+
+        const char* envFrames = std::getenv("ORION_RT_PROBE_FRAMES");
+        if(envFrames != nullptr && envFrames[0] != '\0')
+        {
+            const long parsed = std::atol(envFrames);
+            if(parsed > 0 && parsed <= 2000)
+            {
+                framesTotal = static_cast<uint32_t>(parsed);
+            }
+        }
+    }
+
+    if(!armed) return;
+
+    if(framesRemaining == 0u)
+    {
+        // 自动模式（ORION_RT_PROBE_AUTO=1）：无需触发文件，每 pollInterval 帧
+        // 自动开一窗（artifact 周期 ~1.2s，任意窗口必含坏帧）。手动模式照旧。
+        if(s_rtProbeAuto)
+        {
+            if(s_rtProbeAutoWindows >= s_rtProbeAutoMaxWindows) return;
+            if((pollCount++ % s_rtProbeAutoIntervalPolls) != 0u) return;
+            ++s_rtProbeAutoWindows;
+        }
+        else
+        {
+            // 每 30 帧查一次触发文件；命中即删除并开窗。
+            if((pollCount++ % 30u) != 0u) return;
+
+            std::ifstream trigger(
+                ResolveRTXRuntimePath("rt_probe_trigger").c_str());
+            if(!trigger.good()) return;
+            trigger.close();
+            std::remove(
+                ResolveRTXRuntimePath("rt_probe_trigger").c_str());
+        }
+
+        framesRemaining = framesTotal;
+        std::error_code probeFsEc;
+        std::filesystem::create_directories(
+            ResolveRTXRuntimePath("rt_probe"), probeFsEc);
+        RTLogFlushed(
+            "[RT-PROBE] ON frames=" + std::to_string(framesTotal) +
+            " dir=" + (probeFsEc ? "FAIL" : "ok"));
+        return;
+    }
+
+    if(g_rtOutputImage == VK_NULL_HANDLE ||
+       g_rtOutputWidth == 0u || g_rtOutputHeight == 0u ||
+       g_rtOutputLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+    {
+        // 2026-11-30：无效帧（菜单/加载）不消耗窗口预算，保留待进世界后再开窗。
+        static bool s_rtProbeInvalidLogged = false;
+        if(!s_rtProbeInvalidLogged)
+        {
+            s_rtProbeInvalidLogged = true;
+            RTLogFlushed("[RT-PROBE] rtOutput 未就绪，窗口预算保留");
+        }
+        return;
+    }
+
+    const uint32_t dumpSerial = framesTotal - framesRemaining;
+    --framesRemaining;
+
+    // 深度图每 8 帧采一次；布局未就绪则跳过。
+    bool dumpDepth =
+        (dumpSerial % 8u) == 0u &&
+        g_dlssDepthImage != VK_NULL_HANDLE &&
+        g_dlssDepthWidth == g_rtOutputWidth &&
+        g_dlssDepthHeight == g_rtOutputHeight &&
+        g_dlssDepthLayout != VK_IMAGE_LAYOUT_UNDEFINED;
+
+    // 2026-11-30 云链取证：云解析图/云深度图每 4 帧采一次（坏帧嫌疑 =
+    // volumetric_cloud_composite 的 bandWeight 轮廓线 + 陈旧云内容）。
+    bool dumpCloud =
+        (dumpSerial % 16u) == 0u &&
+        g_volumetricCloudResolvedImage != VK_NULL_HANDLE &&
+        g_volumetricCloudDepthImage != VK_NULL_HANDLE &&
+        g_volumetricCloudWidth > 0u && g_volumetricCloudHeight > 0u &&
+        g_volumetricCloudResolvedLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+        g_volumetricCloudDepthLayout != VK_IMAGE_LAYOUT_UNDEFINED;
+
+    const VkDeviceSize colorBytes =
+        static_cast<VkDeviceSize>(g_rtOutputWidth) *
+        static_cast<VkDeviceSize>(g_rtOutputHeight) * 8ull;
+    const VkDeviceSize depthBytes =
+        static_cast<VkDeviceSize>(g_rtOutputWidth) *
+        static_cast<VkDeviceSize>(g_rtOutputHeight) * 4ull;
+    const VkDeviceSize cloudBytes =
+        static_cast<VkDeviceSize>(g_volumetricCloudWidth) *
+        static_cast<VkDeviceSize>(g_volumetricCloudHeight) * 8ull;
+    const VkDeviceSize cloudDepthBytes =
+        static_cast<VkDeviceSize>(g_volumetricCloudWidth) *
+        static_cast<VkDeviceSize>(g_volumetricCloudHeight) * 4ull;
+
+    VkBuffer colorBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory colorMemory = VK_NULL_HANDLE;
+    VkBuffer depthBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory depthMemory = VK_NULL_HANDLE;
+    VkBuffer cloudBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory cloudMemory = VK_NULL_HANDLE;
+    VkBuffer cloudDepthBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory cloudDepthMemory = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+
+    auto createReadbackBuffer = [](
+        VkDeviceSize bytes,
+        VkBuffer* outBuffer,
+        VkDeviceMemory* outMemory) -> bool
+    {
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = bytes;
+        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        if(vkCreateBuffer(g_device, &bufferInfo, nullptr, outBuffer) !=
+           VK_SUCCESS)
+        {
+            return false;
+        }
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(g_device, *outBuffer, &req);
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.allocationSize = req.size;
+        allocInfo.memoryTypeIndex =
+            findMemoryType(
+                g_physicalDevice,
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+
+        if(allocInfo.memoryTypeIndex == 0xFFFFFFFFu)
+        {
+            allocInfo.memoryTypeIndex =
+                findMemoryType(
+                    g_physicalDevice,
+                    req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+
+        if(allocInfo.memoryTypeIndex == 0xFFFFFFFFu ||
+           vkAllocateMemory(g_device, &allocInfo, nullptr, outMemory) !=
+               VK_SUCCESS)
+        {
+            vkDestroyBuffer(g_device, *outBuffer, nullptr);
+            *outBuffer = VK_NULL_HANDLE;
+            return false;
+        }
+
+        vkBindBufferMemory(g_device, *outBuffer, *outMemory, 0u);
+        return true;
+    };
+
+    if(!createReadbackBuffer(colorBytes, &colorBuffer, &colorMemory))
+    {
+        RTLogFlushed("[RT-PROBE] color buffer create failed");
+        return;
+    }
+
+    if(dumpDepth &&
+       !createReadbackBuffer(depthBytes, &depthBuffer, &depthMemory))
+    {
+        dumpDepth = false;
+    }
+
+    if(dumpCloud &&
+       (!createReadbackBuffer(cloudBytes, &cloudBuffer, &cloudMemory) ||
+        !createReadbackBuffer(cloudDepthBytes, &cloudDepthBuffer,
+            &cloudDepthMemory)))
+    {
+        dumpCloud = false;
+    }
+
+    VkCommandBufferAllocateInfo cmdAlloc{};
+    cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmdAlloc.commandPool = g_rtCommandPool;
+    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdAlloc.commandBufferCount = 1u;
+
+    if(vkAllocateCommandBuffers(g_device, &cmdAlloc, &cmd) != VK_SUCCESS)
+    {
+        RTLogFlushed("[RT-PROBE] cmd alloc failed");
+        vkFreeMemory(g_device, colorMemory, nullptr);
+        vkDestroyBuffer(g_device, colorBuffer, nullptr);
+        if(depthBuffer != VK_NULL_HANDLE)
+        {
+            vkFreeMemory(g_device, depthMemory, nullptr);
+            vkDestroyBuffer(g_device, depthBuffer, nullptr);
+        }
+        if(cloudBuffer != VK_NULL_HANDLE)
+        {
+            vkFreeMemory(g_device, cloudMemory, nullptr);
+            vkDestroyBuffer(g_device, cloudBuffer, nullptr);
+        }
+        if(cloudDepthBuffer != VK_NULL_HANDLE)
+        {
+            vkFreeMemory(g_device, cloudDepthMemory, nullptr);
+            vkDestroyBuffer(g_device, cloudDepthBuffer, nullptr);
+        }
+        return;
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &beginInfo);
+
+    auto recordImageCopy = [](
+        VkCommandBuffer cmd,
+        VkImage image,
+        VkImageLayout trackedLayout,
+        VkBuffer buffer,
+        uint32_t width,
+        uint32_t height)
+    {
+        VkImageMemoryBarrier toTransfer{};
+        toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toTransfer.oldLayout = trackedLayout;
+        toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransfer.image = image;
+        toTransfer.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        toTransfer.subresourceRange.levelCount = 1u;
+        toTransfer.subresourceRange.layerCount = 1u;
+        toTransfer.srcAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &toTransfer);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1u;
+        region.imageExtent.width = width;
+        region.imageExtent.height = height;
+        region.imageExtent.depth = 1u;
+
+        vkCmdCopyImageToBuffer(
+            cmd,
+            image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            buffer,
+            1u,
+            &region);
+
+        VkImageMemoryBarrier toRead = toTransfer;
+        toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toRead.newLayout = trackedLayout;
+        toRead.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toRead.dstAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &toRead);
+    };
+
+    recordImageCopy(
+        cmd,
+        g_rtOutputImage,
+        g_rtOutputLayout,
+        colorBuffer,
+        g_rtOutputWidth,
+        g_rtOutputHeight);
+
+    if(dumpDepth)
+    {
+        recordImageCopy(
+            cmd,
+            g_dlssDepthImage,
+            g_dlssDepthLayout,
+            depthBuffer,
+            g_rtOutputWidth,
+            g_rtOutputHeight);
+    }
+
+    if(dumpCloud)
+    {
+        recordImageCopy(
+            cmd,
+            g_volumetricCloudResolvedImage,
+            g_volumetricCloudResolvedLayout,
+            cloudBuffer,
+            g_volumetricCloudWidth,
+            g_volumetricCloudHeight);
+        recordImageCopy(
+            cmd,
+            g_volumetricCloudDepthImage,
+            g_volumetricCloudDepthLayout,
+            cloudDepthBuffer,
+            g_volumetricCloudWidth,
+            g_volumetricCloudHeight);
+    }
+
+    vkEndCommandBuffer(cmd);
+
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &cmd;
+
+    bool written = false;
+
+    if(vkQueueSubmit(g_queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS)
+    {
+        vkQueueWaitIdle(g_queue);
+
+        const std::string colorName =
+            "rt_probe\\color_" + std::to_string(dumpSerial) + ".bin";
+
+        std::ofstream out(
+            ResolveRTXRuntimePath(colorName.c_str()).c_str(),
+            std::ios::binary);
+
+        if(out.good())
+        {
+            void* mapped = nullptr;
+            if(vkMapMemory(
+                   g_device, colorMemory, 0u, VK_WHOLE_SIZE, 0u, &mapped) ==
+               VK_SUCCESS)
+            {
+                out.write(
+                    static_cast<const char*>(mapped),
+                    static_cast<std::streamsize>(colorBytes));
+                vkUnmapMemory(g_device, colorMemory);
+                written = true;
+            }
+        }
+
+        // 帧内快照（trace-done 时刻的图像，= 上一帧 RT 腿刚结束时）。
+        if(s_rtProbeMidMapped != nullptr)
+        {
+            const std::string midName =
+                "rt_probe\\mid_" + std::to_string(dumpSerial) + ".bin";
+            std::ofstream outMid(
+                ResolveRTXRuntimePath(midName.c_str()).c_str(),
+                std::ios::binary);
+            if(outMid.good())
+            {
+                outMid.write(
+                    static_cast<const char*>(s_rtProbeMidMapped),
+                    static_cast<std::streamsize>(colorBytes));
+            }
+        }
+
+        if(dumpDepth)
+        {
+            const std::string depthName =
+                "rt_probe\\depth_" + std::to_string(dumpSerial) + ".bin";
+
+            std::ofstream outDepth(
+                ResolveRTXRuntimePath(depthName.c_str()).c_str(),
+                std::ios::binary);
+
+            if(outDepth.good())
+            {
+                void* mapped = nullptr;
+                if(vkMapMemory(
+                       g_device, depthMemory, 0u, VK_WHOLE_SIZE, 0u,
+                       &mapped) == VK_SUCCESS)
+                {
+                    outDepth.write(
+                        static_cast<const char*>(mapped),
+                        static_cast<std::streamsize>(depthBytes));
+                    vkUnmapMemory(g_device, depthMemory);
+                }
+            }
+        }
+        if(dumpCloud && cloudBuffer != VK_NULL_HANDLE)
+        {
+            const std::string cloudName =
+                "rt_probe\\cloud_" + std::to_string(dumpSerial) + ".bin";
+            std::ofstream outCloud(
+                ResolveRTXRuntimePath(cloudName.c_str()).c_str(),
+                std::ios::binary);
+            if(outCloud.good())
+            {
+                void* mapped = nullptr;
+                if(vkMapMemory(
+                       g_device, cloudMemory, 0u, VK_WHOLE_SIZE, 0u,
+                       &mapped) == VK_SUCCESS)
+                {
+                    outCloud.write(
+                        static_cast<const char*>(mapped),
+                        static_cast<std::streamsize>(cloudBytes));
+                    vkUnmapMemory(g_device, cloudMemory);
+                }
+            }
+            if(cloudDepthBuffer != VK_NULL_HANDLE)
+            {
+                const std::string cloudZName =
+                    "rt_probe\\cloudz_" + std::to_string(dumpSerial) + ".bin";
+                std::ofstream outCloudZ(
+                    ResolveRTXRuntimePath(cloudZName.c_str()).c_str(),
+                    std::ios::binary);
+                if(outCloudZ.good())
+                {
+                    void* mapped = nullptr;
+                    if(vkMapMemory(
+                           g_device, cloudDepthMemory, 0u, VK_WHOLE_SIZE, 0u,
+                           &mapped) == VK_SUCCESS)
+                    {
+                        outCloudZ.write(
+                            static_cast<const char*>(mapped),
+                            static_cast<std::streamsize>(cloudDepthBytes));
+                        vkUnmapMemory(g_device, cloudDepthMemory);
+                    }
+                }
+            }
+        }
+    }
+
+    vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &cmd);
+    vkFreeMemory(g_device, colorMemory, nullptr);
+    vkDestroyBuffer(g_device, colorBuffer, nullptr);
+    if(depthBuffer != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, depthMemory, nullptr);
+        vkDestroyBuffer(g_device, depthBuffer, nullptr);
+    }
+    if(cloudBuffer != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, cloudMemory, nullptr);
+        vkDestroyBuffer(g_device, cloudBuffer, nullptr);
+    }
+    if(cloudDepthBuffer != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, cloudDepthMemory, nullptr);
+        vkDestroyBuffer(g_device, cloudDepthBuffer, nullptr);
+    }
+
+    if(!written)
+    {
+        RTLogFlushed(
+            "[RT-PROBE] frame " + std::to_string(dumpSerial) + " 写盘失败");
+    }
+
+    if(framesRemaining == 0u)
+    {
+        RTLogFlushed(
+            "[RT-PROBE] done serial=" + std::to_string(framesTotal) +
+            " w=" + std::to_string(g_rtOutputWidth) +
+            " h=" + std::to_string(g_rtOutputHeight) +
+            " (color rgba16f / depth R32)");
+    }
+}
+
 // 2026-11-14：阶段标记的**定义**必须放在 extern "C" 之外。
 // 之前误插到 `extern "C"` 与 JNIEXPORT 函数之间，把 C 链接抢走 ⇒ 导出名变成
 // C++ 修饰名（?Java_...@@YAX...）⇒ JNI 解析不到 ⇒ UnsatisfiedLinkError，
@@ -1360,8 +2052,12 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     applyRenderThreadPriorityOnce();
     RTXMarkPhase("frame:prio");
 
+
     orionCaptureDeterministicFrameHash();
     RTXMarkPhase("frame:hash");
+
+    orionRtProbeFrameStartPoll();
+    RTXMarkPhase("frame:rtprobe");
 
     perfL10CpuPhaseBeginFrame();
     RTXMarkPhase("frame:phaseCpu");
@@ -1377,6 +2073,30 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     ensurePbrAtlasSampler();
     RTXMarkPhase("frame:atlas");
+
+    bool forceSyncWorldResetPublish = false;
+    if(g_worldResetPendingDescriptorSync.exchange(false, std::memory_order_acq_rel))
+    {
+        PERF_L10_TIME_STALL("worldResetDeviceIdle", FGDeviceWaitIdle(g_device));
+        for(uint32_t slot = 0u; slot < ENTITY_RT_TEXTURE_SLOT_COUNT; ++slot)
+        {
+            g_entityTextureViews[slot] = VK_NULL_HANDLE;
+            g_entityTextureSamplers[slot] = VK_NULL_HANDLE;
+            g_entityNormalViews[slot] = VK_NULL_HANDLE;
+            g_entityNormalSamplers[slot] = VK_NULL_HANDLE;
+            g_entitySpecularViews[slot] = VK_NULL_HANDLE;
+            g_entitySpecularSamplers[slot] = VK_NULL_HANDLE;
+        }
+        for(uint32_t slot = 0u; slot < PARTICLE_RT_TEXTURE_SLOT_COUNT; ++slot)
+        {
+            g_particleTextureViews[slot] = VK_NULL_HANDLE;
+            g_particleTextureSamplers[slot] = VK_NULL_HANDLE;
+        }
+        g_entityTexturesDirty = true;
+        g_entityPbrTexturesDirty = true;
+        g_particleTexturesDirty = true;
+        forceSyncWorldResetPublish = true;
+    }
 
     const bool publishPbrAtlases =
         g_pbrAtlasesDirty &&
@@ -1454,6 +2174,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         publishEndSkyAtlasTexture;
 
     const bool texturePublishDue =
+        forceSyncWorldResetPublish ||
         reloadTexturePublish ||
         g_perfL10FrameSerial >= g_perfL10NextTexturePublishFrame;
 
@@ -1512,10 +2233,17 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         VkDescriptorSet targetDescriptorSet = g_rayTracingDescriptorSet;
         VkDescriptorSet oldDescriptorSet = g_rayTracingDescriptorSet;
         if(
+            !forceSyncWorldResetPublish &&
             !reloadTexturePublish &&
             churnTexturePublish &&
             g_rtDescriptorRingReady &&
-            g_rtDescriptorRingLiveIndex < RT_DESCRIPTOR_RING_SIZE
+            g_rtDescriptorRingLiveIndex < RT_DESCRIPTOR_RING_SIZE &&
+            g_rtDescriptorRingLastUsedFrame[g_rtDescriptorRingLiveIndex] != UINT64_MAX &&
+            g_tlas != VK_NULL_HANDLE &&
+            g_atlasImageView != VK_NULL_HANDLE &&
+            g_atlasSampler != VK_NULL_HANDLE &&
+            g_entityPbrFallbackView != VK_NULL_HANDLE &&
+            g_entityPbrFallbackSampler != VK_NULL_HANDLE
         )
         {
             const uint32_t candidate =
@@ -1537,11 +2265,14 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         }
         g_rtDescriptorRingLastPublishUsedRing = useRingRotation;
 
-        if(!useRingRotation && (reloadTexturePublish || churnTexturePublish))
+        if(!useRingRotation && !forceSyncWorldResetPublish && (reloadTexturePublish || churnTexturePublish))
         {
             PERF_L10_TIME_STALL("atlasPublishDeviceIdle", FGDeviceWaitIdle(g_device));
         }
 
+        VkWriteDescriptorSetAccelerationStructureKHR ringTlasInfo{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+        };
         VkDescriptorImageInfo normalInfo{};
         VkDescriptorImageInfo specularInfo{};
         VkDescriptorImageInfo atlasInfo{};
@@ -1552,8 +2283,21 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         VkDescriptorImageInfo rainStreakInfo{};
         VkDescriptorImageInfo starMapInfo{};
         VkDescriptorImageInfo endSkyAtlasInfo{};
-        VkWriteDescriptorSet writes[10]{};
+        VkWriteDescriptorSet writes[16]{};
         uint32_t writeCount = 0u;
+
+        if(useRingRotation)
+        {
+            ringTlasInfo.accelerationStructureCount = 1u;
+            ringTlasInfo.pAccelerationStructures = &g_tlas;
+            VkWriteDescriptorSet& tlasWrite = writes[writeCount++];
+            tlasWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            tlasWrite.pNext = &ringTlasInfo;
+            tlasWrite.dstSet = targetDescriptorSet;
+            tlasWrite.dstBinding = 0u;
+            tlasWrite.descriptorCount = 1u;
+            tlasWrite.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        }
 
         if(publishAlbedoAtlas)
         {
@@ -1594,7 +2338,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
             specularWrite.pImageInfo = &specularInfo;
         }
 
-        if(publishEntityTextures)
+        if(publishEntityTextures || useRingRotation)
         {
             for(uint32_t slot = 0u;
                 slot < ENTITY_RT_TEXTURE_SLOT_COUNT;
@@ -1621,7 +2365,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
             entityWrite.pImageInfo = entityInfos;
         }
 
-        if(publishEntityPbrTextures)
+        if(publishEntityPbrTextures || useRingRotation)
         {
             for(uint32_t slot = 0u;
                 slot < ENTITY_RT_TEXTURE_SLOT_COUNT;
@@ -1669,7 +2413,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
             entitySpecularWrite.pImageInfo = entitySpecularInfos;
         }
 
-        if(publishParticleTextures)
+        if(publishParticleTextures || useRingRotation)
         {
             for(uint32_t slot = 0u; slot < PARTICLE_RT_TEXTURE_SLOT_COUNT; ++slot)
             {
@@ -1785,6 +2529,10 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
             uint32_t copyCount = 0u;
             for(uint32_t b = 0u; b < RT_DESCRIPTOR_MAX_BINDINGS; ++b)
             {
+                if(b == 0u)
+                {
+                    continue;
+                }
                 const uint32_t count = g_rtDescriptorWrittenBindingCount[b];
                 if(count > 0u && !writtenNow[b])
                 {
@@ -1801,6 +2549,10 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
             }
             g_rayTracingDescriptorSet = targetDescriptorSet;
             g_rtDescriptorRingLiveIndex = nextRingSlot;
+            if(g_tlas != VK_NULL_HANDLE)
+            {
+                g_tlasDescriptorHandle = g_tlas;
+            }
             vkUpdateDescriptorSets(g_device, writeCount, writes, copyCount, copies);
         }
         else
@@ -2114,22 +2866,17 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     }
 
     if(g_worldGeometryDirty.load(std::memory_order_acquire) ||
-       g_handRebuildRequested.load(std::memory_order_acquire))
+       g_handRebuildRequested.load(std::memory_order_acquire) ||
+       g_entityRebuildRequested.load(std::memory_order_acquire))
     {
-        const bool handRebuildImmediate =
+        const bool handReq =
             g_handRebuildRequested.exchange(false, std::memory_order_acq_rel);
-        if(g_entityRebuildRequested.exchange(false, std::memory_order_acq_rel) ||
-           handRebuildImmediate)
+        const bool entityReq =
+            g_entityRebuildRequested.exchange(false, std::memory_order_acq_rel);
+        const bool thirdPersonImm =
+            g_thirdPersonImmediateRebuild.exchange(false, std::memory_order_acq_rel);
+        if(entityReq || handReq)
         {
-            // 2026-11-09：动态层（实体/手/粒子/局部光）此前**无条件**触发
-            // 整世界重建（绕过下面那条 6 帧间隔）⇒ 实体一动就每帧全量遍历
-            // section + 全表 sort。实测（939 个样本）：geometry 段 100% 是
-            // rebuild，中位 2.96 ms、p90 13.6 ms、max 43 ms，而 TLAS/上传
-            // 等"other"只有 0.01 ms。
-            // 这里给它一个独立节流窗口（默认 2 帧 ≈ 30 Hz），未到期就把请求
-            // 放回去，不丢更新。回退：ORION_DYN_REBUILD_INTERVAL=1 ⇒ 逐帧重建。
-            // 2026-11-26：第一人称手部变化（handRebuildImmediate）绕过节流立即重建，
-            // 消除隔帧滞后与转视角鬼影（静止时 handChanged==false，不触发）。
             static const uint32_t dynRebuildInterval = []()
             {
                 const char* raw = std::getenv("ORION_DYN_REBUILD_INTERVAL");
@@ -2144,34 +2891,65 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                 lastDynRebuildFrame == 0u ||
                 g_perfL10FrameSerial >= lastDynRebuildFrame + dynRebuildInterval;
 
-            if(!dynRebuildDue && !forceCameraCullRebuild && !handRebuildImmediate)
+            if(dynRebuildDue || forceCameraCullRebuild || thirdPersonImm)
             {
-                g_entityRebuildRequested.store(true, std::memory_order_release);
+                lastDynRebuildFrame = g_perfL10FrameSerial;
+
+                const auto rtxRebuildCallBegin = std::chrono::steady_clock::now();
+
+                g_rtFramePhase.store(2, std::memory_order_relaxed);
+
+                const bool rtxRebuildDone =
+                    rebuildWorldGeometry(SECTION_REBUILD_MAX_SECTIONS_PER_BATCH, false);
+
+                g_rtFramePhase.store(3, std::memory_order_relaxed);
+
+                rtxGeometryRebuildMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - rtxRebuildCallBegin).count();
+
+                if(!rtxRebuildDone)
+                {
+                    if(entityReq)
+                    {
+                        g_entityRebuildRequested.store(true, std::memory_order_release);
+                    }
+                    if(handReq)
+                    {
+                        g_handRebuildRequested.store(true, std::memory_order_release);
+                    }
+                    if(thirdPersonImm)
+                    {
+                        g_thirdPersonImmediateRebuild.store(true, std::memory_order_release);
+                    }
+                }
             }
-            else
+            else if(handReq)
             {
-            lastDynRebuildFrame = g_perfL10FrameSerial;
+                if(entityReq)
+                {
+                    g_entityRebuildRequested.store(true, std::memory_order_release);
+                }
 
-            const auto rtxRebuildCallBegin = std::chrono::steady_clock::now();
+                const auto rtxRebuildCallBegin = std::chrono::steady_clock::now();
 
-            g_rtFramePhase.store(2, std::memory_order_relaxed);
+                g_rtFramePhase.store(2, std::memory_order_relaxed);
 
-            const bool rtxRebuildDone =
-                rebuildWorldGeometry(SECTION_REBUILD_MAX_SECTIONS_PER_BATCH);
+                const bool rtxRebuildDone =
+                    rebuildWorldGeometry(SECTION_REBUILD_MAX_SECTIONS_PER_BATCH, true);
 
-            g_rtFramePhase.store(3, std::memory_order_relaxed);
+                g_rtFramePhase.store(3, std::memory_order_relaxed);
 
-            rtxGeometryRebuildMs += std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - rtxRebuildCallBegin).count();
+                rtxGeometryRebuildMs += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - rtxRebuildCallBegin).count();
 
-            if(!rtxRebuildDone)
-            {
-                g_entityRebuildRequested.store(true, std::memory_order_release);
-                if(handRebuildImmediate)
+                if(!rtxRebuildDone)
                 {
                     g_handRebuildRequested.store(true, std::memory_order_release);
                 }
             }
+            else
+            {
+                g_entityRebuildRequested.store(true, std::memory_order_release);
             }
         }
         else
@@ -4157,6 +4935,7 @@ if(rrGuideBarrierCount > 0)
         }
     }
     rtCheckpoint(cmd, "frame:trace-done");
+    rtProbeRecordMidFrameCopy(cmd);
     rtSpikeTrace = rtMark();
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_TRACE);
 
@@ -5889,7 +6668,13 @@ sl::ResourceTag outputTag(
             inputs[inputCount++] = &rrDiffuseAlbedoTag;
             inputs[inputCount++] = &rrSpecularAlbedoTag;
             inputs[inputCount++] = &rrNormalRoughnessTag;
-            inputs[inputCount++] = &rrSpecularHitDistanceTag;
+            const bool hasSpecularMotion =
+                g_rrSpecularMotionImage != VK_NULL_HANDLE &&
+                g_rrSpecularMotionLayout == VK_IMAGE_LAYOUT_GENERAL;
+            if(!hasSpecularMotion)
+            {
+                inputs[inputCount++] = &rrSpecularHitDistanceTag;
+            }
             inputs[inputCount++] = &g_dlssViewport;
             if(rrTransparencyHintEnabled())
             {
@@ -5900,8 +6685,7 @@ sl::ResourceTag outputTag(
             {
                 inputs[inputCount++] = &dlssExposureTag;
             }
-            if(g_rrSpecularMotionImage != VK_NULL_HANDLE &&
-               g_rrSpecularMotionLayout == VK_IMAGE_LAYOUT_GENERAL)
+            if(hasSpecularMotion)
             {
                 inputs[inputCount++] = &rrSpecularMotionTag;
             }
@@ -6103,29 +6887,24 @@ if(g_dlssOutputLayout != VK_IMAGE_LAYOUT_GENERAL)
 }
 
 
-const bool hdrPresentation =
-    hdrOutputActive() &&
-    g_hdrPostPipeline != VK_NULL_HANDLE;
-
-VkPipeline displayPipeline =
-    hdrPresentation
-        ? g_hdrPostPipeline
-        : g_sdrPostPipeline;
+// HDR10 呈现：HDR 交换链可用即启用。SDR / HDR 共用 g_displayPostPipeline，
+// 由 push.outputEncoding 选择末端编码（0 gamma / 1 PQ Rec.2020）。
+const bool hdrPresentation = hdrOutputActive();
 
 if(
-    displayPipeline ==
+    g_displayPostPipeline ==
         VK_NULL_HANDLE ||
 
-    g_sdrPostPipelineLayout ==
+    g_displayPostPipelineLayout ==
         VK_NULL_HANDLE ||
 
-    g_sdrPostDescriptorSet ==
+    g_displayPostDescriptorSet ==
         VK_NULL_HANDLE
 )
 {
     fprintf(
         stderr,
-        "[RR-6.5.2] display post unavailable\n"
+        "[POST] display post unavailable\n"
     );
 
     logFrameSkip(
@@ -6133,11 +6912,11 @@ if(
         std::string("hdr=") +
             (hdrPresentation ? "1" : "0") +
         " pipeDefined=" +
-            ((displayPipeline != VK_NULL_HANDLE) ? "1" : "0") +
+            ((g_displayPostPipeline != VK_NULL_HANDLE) ? "1" : "0") +
         " layoutDefined=" +
-            ((g_sdrPostPipelineLayout != VK_NULL_HANDLE) ? "1" : "0") +
+            ((g_displayPostPipelineLayout != VK_NULL_HANDLE) ? "1" : "0") +
         " descDefined=" +
-            ((g_sdrPostDescriptorSet != VK_NULL_HANDLE) ? "1" : "0")
+            ((g_displayPostDescriptorSet != VK_NULL_HANDLE) ? "1" : "0")
     );
 
     return;
@@ -6146,10 +6925,14 @@ if(
 
 if(hdrPresentation != g_hdrPresentationWasActive)
 {
-    fprintf(
-        stderr,
+    // 2026-11-28 步骤0：同步落 rt_debug.log（stderr 只进控制台）。
+    char hdrPresentLog[128] = {};
+
+    std::snprintf(
+        hdrPresentLog,
+        sizeof(hdrPresentLog),
         "[RR-6.6] presentation=%s"
-        " requested=%d surfaceHDR10=%d\n",
+        " requested=%d surfaceHDR10=%d",
 
         hdrPresentation
             ? "HDR10/PQ"
@@ -6159,7 +6942,11 @@ if(hdrPresentation != g_hdrPresentationWasActive)
         g_hdrSurfaceSupported.load() ? 1 : 0
     );
 
+    fprintf(stderr, "%s\n", hdrPresentLog);
+
     fflush(stderr);
+
+    RTLogFlushed(hdrPresentLog);
 
     g_hdrPresentationWasActive =
         hdrPresentation;
@@ -6390,9 +7177,17 @@ vkCmdPipelineBarrier(
         aePush.dtSec =
             aeDtSec;
 
+        // AE 的闭环保留纯测光目标；用户曝光补偿由 shader 在自动结果之后原值相加
+        // （不乘 exposureStrength），否则 +1 EV 补偿在 strength=0.3 时只剩 +0.3 EV。
         aePush.keyEV =
             AE_DEFAULT_KEY_EV +
-            g_aeCompensationEV.load();
+            // 2026-11-28：tonemap 显示锚点。AE 的 key 是按 Uchimura 中灰标定的，
+            // 切到 ACES2 等曲线后同一条 key 会差一档以上（ACES2 需要 +0.76 EV 才对等），
+            // 之前是靠 autoExposureCompensation=2.0 在出厂默认里手搓，结果多出 1.24 EV
+            // 把地表推爆。详见 State.cpp::tonemapDisplayAnchorEV。
+            tonemapDisplayAnchorEV(
+                g_postTonemapMode.load()
+            );
 
         aePush.minEV =
             g_aeMinEV;
@@ -6431,8 +7226,10 @@ vkCmdPipelineBarrier(
         aePush.exposureStrength =
             g_postExposureStrength.load();
 
+        // 复用旧的 manualEV push 槽承载「用户曝光补偿」：不改变 60 B push 布局。
+        // 精细分级页的「手动曝光」仍只走 PostDisplayUbo.exposureParams.x。
         aePush.manualEV =
-            g_cgExposureEV.load();
+            g_aeCompensationEV.load();
 
         aePush.displayWhiteScale =
             hdrOutputActive()
@@ -6657,11 +7454,17 @@ vkCmdPipelineBarrier(
             aeStateLog
                 << "[RR-7 STATE]"
                 << " enabled=" << (g_aeEnabled.load() ? 1 : 0)
-                << " currentEV=" << g_aeStateCpu[0]
+                // exposureEV = 画面实际施加的 EV（已含自动曝光强度，rr_ae_adapt.comp 写入）
+                << " exposureEV=" << g_aeStateCpu[0]
+                << " strength=" << g_postExposureStrength.load()
                 << " targetEV=" << g_aeStateCpu[1]
                 << " avgLogLuma=" << g_aeStateCpu[2]
                 << " samples="
                 << reinterpret_cast<const uint32_t*>(g_aeStateCpu)[3]
+                << " keyEV=" << (AE_DEFAULT_KEY_EV + g_aeCompensationEV.load()
+                                 + tonemapDisplayAnchorEV(g_postTonemapMode.load()))
+                << " tonemap=" << g_postTonemapMode.load()
+                << " anchorEV=" << tonemapDisplayAnchorEV(g_postTonemapMode.load())
                 << " maxEV=" << g_aeMaxEV
                 << " log=[" << AE_LOG2_MIN << "," << AE_LOG2_MAX << "]"
                 << " trim=[" << g_aeTrimLow << "," << g_aeTrimHigh << "]"
@@ -6679,15 +7482,19 @@ vkCmdPipelineBarrier(
             fprintf(
                 stderr,
                 "[RR-7] auto exposure ACTIVE"
-                " enabled=%d keyEV=%.3f range=[%.2f,%.2f]\n",
+                " enabled=%d keyEV=%.3f range=[%.2f,%.2f]"
+                " tonemap=%d anchorEV=%+.2f\n",
 
                 g_aeEnabled.load() ? 1 : 0,
                 double(
                     AE_DEFAULT_KEY_EV +
-                    g_aeCompensationEV.load()
+                    g_aeCompensationEV.load() +
+                    tonemapDisplayAnchorEV(g_postTonemapMode.load())
                 ),
                 double(g_aeMinEV),
-                double(g_aeMaxEV)
+                double(g_aeMaxEV),
+                g_postTonemapMode.load(),
+                double(tonemapDisplayAnchorEV(g_postTonemapMode.load()))
             );
 
             fflush(stderr);
@@ -6699,99 +7506,95 @@ vkCmdPipelineBarrier(
 }
 
 
+// ---- 显示后处理：曝光 → tonemap → 分级 → 输出编码（+ 融合 RCAS）--------------
+// 锐化开着就写到独立图（RCAS 需要邻域），否则原地改写 DLSS 输出。
 recordBloom(cmd);
 
+const float postSharpenStrength = colorNeutralDiagnosticActive() ? 0.0f : g_postSharpenStrength.load();
+const bool fusedRcas =
+    (postSharpenStrength > 0.001f) &&
+    ensureRcasOutputImage(g_dlssOutputWidth, g_dlssOutputHeight);
+bindDisplayPostWriteTarget(fusedRcas ? g_rcasOutputView : g_dlssOutputView);
+
 {
-ScopedVkDebugLabel sdrLabel(cmd, "SDR-Post");
+ScopedVkDebugLabel postLabel(cmd, "Display-Post");
 bakeAces2Lut3DIfNeeded(cmd);
 
-vkCmdBindPipeline(
-    cmd,
-    VK_PIPELINE_BIND_POINT_COMPUTE,
-    displayPipeline
-);
+if(fusedRcas)
+{
+    VkImageMemoryBarrier rcasOutBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    rcasOutBarrier.oldLayout = g_rcasOutputLayout;
+    rcasOutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    rcasOutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    rcasOutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    rcasOutBarrier.srcAccessMask = (g_rcasOutputLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+        ? 0u
+        : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    rcasOutBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    rcasOutBarrier.image = g_rcasOutputImage;
+    rcasOutBarrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+    vkCmdPipelineBarrier(
+        cmd,
+        (g_rcasOutputLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+            ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+            : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT),
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &rcasOutBarrier);
+}
 
-
+const PostDisplayUbo postSnapshot = snapshotPostDisplayUbo();
+const bool colorCapture = beginColorDiagnosticCapture(cmd, postSnapshot, hdrPresentation);
+vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_displayPostPipeline);
 vkCmdBindDescriptorSets(
     cmd,
-
     VK_PIPELINE_BIND_POINT_COMPUTE,
-
-    g_sdrPostPipelineLayout,
-
+    g_displayPostPipelineLayout,
     0,
     1,
-    &g_sdrPostDescriptorSet,
-
+    &g_displayPostDescriptorSet,
     0,
     nullptr
 );
 
-
 {
-    PostProcessingPush postPush{};
-    postPush.tonemapMode = g_postTonemapMode.load();
-    postPush.exposureStrength = g_postExposureStrength.load();
-    postPush.contrast = g_postContrast.load();
-    postPush.saturation = g_postSaturation.load();
-    postPush.gamma = g_postGamma.load();
-    postPush.gainR = g_postGainR.load();
-    postPush.gainG = g_postGainG.load();
-    postPush.gainB = g_postGainB.load();
-    postPush.manualEV = g_cgExposureEV.load();
-    postPush.blackPoint = g_cgBlackPoint.load();
-    postPush.whitePoint = g_cgWhitePoint.load();
-    postPush.gradeContrast = g_cgContrast.load();
-    postPush.gradePivot = g_cgPivot.load();
-    postPush.liftR = g_cgLiftR.load();
-    postPush.liftG = g_cgLiftG.load();
-    postPush.liftB = g_cgLiftB.load();
-    postPush.gradeGammaR = g_cgGammaR.load();
-    postPush.gradeGammaG = g_cgGammaG.load();
-    postPush.gradeGammaB = g_cgGammaB.load();
-    postPush.gradeGainR = g_cgGainR.load();
-    postPush.gradeGainG = g_cgGainG.load();
-    postPush.gradeGainB = g_cgGainB.load();
-    postPush.shadowHue = g_cgShadowHue.load();
-    postPush.shadowStrength = g_cgShadowStrength.load();
-    postPush.highlightHue = g_cgHighlightHue.load();
-    postPush.highlightStrength = g_cgHighlightStrength.load();
-    postPush.vibrance = g_cgVibrance.load();
-    postPush.fade = g_cgFade.load();
-    postPush.vignette = g_cgVignette.load();
-    postPush.vignetteRadius = g_cgVignetteRadius.load();
-    postPush.hueRotate = g_cgHueRotate.load();
-    postPush.tintGreen = g_cgTintGreen.load();
+    // 数值旋钮 → UBO（持久映射，逐帧覆写）；开关 → 16 B push。
+    PostDisplayUbo* ubo = acquirePostDisplayUboForWrite();
+    if(ubo != nullptr)
+    {
+        *ubo = postSnapshot;
+    }
+
+    PostDisplayPush push{};
+    push.tonemapMode = static_cast<int32_t>(g_postTonemapMode.load());
+    push.outputEncoding = hdrPresentation ? 1 : 0;
+    push.sharpness = fusedRcas ? std::clamp(postSharpenStrength, 0.0f, 1.0f) : 0.0f;
+    push.flags = colorCapture ? 1 : 0;
     vkCmdPushConstants(
         cmd,
-        g_sdrPostPipelineLayout,
+        g_displayPostPipelineLayout,
         VK_SHADER_STAGE_COMPUTE_BIT,
         0u,
-        static_cast<uint32_t>(sizeof(postPush)),
-        &postPush
+        static_cast<uint32_t>(sizeof(push)),
+        &push
     );
 }
 
+// rr_display_post.comp：16×16 线程组（锐化与非锐化路径同组大小）。
+vkCmdDispatch(
+    cmd,
+    (g_dlssOutputWidth + 15u) / 16u,
+    (g_dlssOutputHeight + 15u) / 16u,
+    1u
+);
+if(colorCapture) endColorDiagnosticCapture(cmd);
+}
+
+if(fusedRcas)
 {
-    ScopedVkDebugLabel sdrToneLabel(cmd, "SDR-Tonemap");
-    vkCmdDispatch(
-        cmd,
-
-        (
-            g_dlssOutputWidth +
-            7
-        ) / 8,
-
-        (
-            g_dlssOutputHeight +
-            7
-        ) / 8,
-
-        1
-    );
+    g_rcasOutputLayout = VK_IMAGE_LAYOUT_GENERAL;
 }
-}
-
+const bool rcasActive = fusedRcas;
+const VkImage presentSrcImage = rcasActive ? g_rcasOutputImage : g_dlssOutputImage;
 
 writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_SDR);
 
@@ -6847,7 +7650,7 @@ dlssToTransfer.dstAccessMask =
     VK_ACCESS_TRANSFER_READ_BIT;
 
 dlssToTransfer.image =
-    g_dlssOutputImage;
+    presentSrcImage;
 
 dlssToTransfer.subresourceRange.aspectMask =
     VK_IMAGE_ASPECT_COLOR_BIT;
@@ -6948,8 +7751,14 @@ vkCmdPipelineBarrier(
 );
 
 
-g_dlssOutputLayout =
-    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+if(rcasActive)
+{
+    g_rcasOutputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+}
+else
+{
+    g_dlssOutputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+}
 
 
 VkImageBlit blit{};
@@ -7023,7 +7832,7 @@ blit.dstSubresource.layerCount = 1;
             vkCmdBlitImage(
                 cmd,
 
-                g_dlssOutputImage,
+                presentSrcImage,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 
                 target,
@@ -7392,7 +8201,7 @@ dlssBack.dstAccessMask =
     VK_ACCESS_MEMORY_WRITE_BIT;
 
 dlssBack.image =
-    g_dlssOutputImage;
+    presentSrcImage;
 
 dlssBack.subresourceRange.aspectMask =
     VK_IMAGE_ASPECT_COLOR_BIT;
@@ -7490,8 +8299,14 @@ vkCmdPipelineBarrier(
         }
 
 
-g_dlssOutputLayout =
-    VK_IMAGE_LAYOUT_GENERAL;
+if(rcasActive)
+{
+    g_rcasOutputLayout = VK_IMAGE_LAYOUT_GENERAL;
+}
+else
+{
+    g_dlssOutputLayout = VK_IMAGE_LAYOUT_GENERAL;
+}
 
     rtCheckpoint(cmd, "frame:end");
 

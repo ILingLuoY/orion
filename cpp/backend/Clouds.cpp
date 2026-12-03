@@ -4,6 +4,7 @@
 
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
+#include "CloudFroxelNeuralWeights.h"
 
 
 // -------------------------------------------------------------------------
@@ -1001,6 +1002,7 @@ void createCloudV4Resources()
     samplerInfo.maxLod = 0.0f;
     check(vkCreateSampler(g_device, &samplerInfo, nullptr, &g_cloudV4AtlasSampler),
         "cloud v4 atlas sampler failed");
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     samplerInfo.maxLod = static_cast<float>(CLOUD_V4_WORLEY_MIPS - 1u);
     check(vkCreateSampler(g_device, &samplerInfo, nullptr, &g_cloudV4WorleySampler),
         "cloud v4 worley sampler failed");
@@ -1276,14 +1278,14 @@ void createCloudV4Resources()
                 continue;
             VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             toTransfer.oldLayout = bakeLayout;
-            toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toTransfer.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             toTransfer.subresourceRange.levelCount = 1u;
             toTransfer.subresourceRange.layerCount = 1u;
             toTransfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             toTransfer.image = mipImages[volume];
             vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &toTransfer);
@@ -1292,7 +1294,9 @@ void createCloudV4Resources()
             {
                 VkImageMemoryBarrier restMips = toTransfer;
                 restMips.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                restMips.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 restMips.srcAccessMask = 0u;
+                restMips.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 restMips.subresourceRange.baseMipLevel = 1u;
                 restMips.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
                 vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1315,13 +1319,13 @@ void createCloudV4Resources()
                 blit.dstOffsets[1] = {static_cast<int32_t>(dstExtent),
                     static_cast<int32_t>(dstExtent), static_cast<int32_t>(dstExtent)};
                 vkCmdBlitImage(commandBuffer,
-                    mipImages[volume], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    mipImages[volume], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     mipImages[volume], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     1u, &blit, VK_FILTER_LINEAR);
 
                 VkImageMemoryBarrier nextLevel{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
                 nextLevel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                nextLevel.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                nextLevel.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 nextLevel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 nextLevel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 nextLevel.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1337,14 +1341,14 @@ void createCloudV4Resources()
             }
 
             VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toRead.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             toRead.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
             toRead.subresourceRange.layerCount = 1u;
-            toRead.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            toRead.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             toRead.image = mipImages[volume];
             vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1600,6 +1604,10 @@ namespace
 {
     constexpr bool kCLOUD_DESCRIPTOR_GENERATION_GUARD = true;
     uint64_t g_volumetricCloudSetGeneration = 0u;
+    VkImage g_volumetricCloudResolvedDepthImage = VK_NULL_HANDLE;
+    VkDeviceMemory g_volumetricCloudResolvedDepthMemory = VK_NULL_HANDLE;
+    VkImageView g_volumetricCloudResolvedDepthView = VK_NULL_HANDLE;
+    VkImageLayout g_volumetricCloudResolvedDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 void createVolumetricCloudResources(uint32_t width, uint32_t height)
@@ -1731,6 +1739,20 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     check(vkCreateImageView(g_device, &viewInfo, nullptr, &g_volumetricCloudDepthView),
         "volumetric cloud depth image view create failed");
         RTLogFlushed("[VOLCLOUD] passed check at L39697");
+
+    check(vkCreateImage(g_device, &imageInfo, nullptr, &g_volumetricCloudResolvedDepthImage),
+        "volumetric cloud resolved depth image create failed");
+    vkGetImageMemoryRequirements(g_device, g_volumetricCloudResolvedDepthImage, &requirements);
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = findMemoryType(g_physicalDevice,
+        requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(g_device, &allocation, nullptr, &g_volumetricCloudResolvedDepthMemory),
+        "volumetric cloud resolved depth image allocate failed");
+    check(vkBindImageMemory(g_device, g_volumetricCloudResolvedDepthImage,
+        g_volumetricCloudResolvedDepthMemory, 0u), "volumetric cloud resolved depth image bind failed");
+    viewInfo.image = g_volumetricCloudResolvedDepthImage;
+    check(vkCreateImageView(g_device, &viewInfo, nullptr, &g_volumetricCloudResolvedDepthView),
+        "volumetric cloud resolved depth image view create failed");
 
     // =====================================================================
     // 3D Froxel Volumetric Fog & Light resources (decoupled from cloud res):
@@ -1894,8 +1916,8 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
         g_godRayHistoryNeedsClear.store(true);
     }
 
-    // Bindings 0..29 (30 entries total). Binding 29 = equirect sky LUT (g_skyScatteringView).
-    VkDescriptorSetLayoutBinding renderBindings[31]{};
+    // Bindings 0..34 (35 entries total).
+    VkDescriptorSetLayoutBinding renderBindings[35]{};
     renderBindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     renderBindings[1] = { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
@@ -1963,16 +1985,28 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     // 30 = dynamic moving lights SSBO (binding 61 in RT set)
     renderBindings[30] = { 30u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    // 31 = Hillaire Transmittance LUT (256x64 2D)
+    renderBindings[31] = { 31u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    // 32 = Hillaire Aerial Perspective 3D LUT (32x32x32 3D)
+    renderBindings[32] = { 32u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    // 33 = v5 Froxel Neural Light Field 0 (128x72x64 3D: t1, msSun2, msSun3p, d0_norm)
+    renderBindings[33] = { 33u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    // 34 = v5 Froxel Neural Light Field 1 (128x72x64 3D: msSky, msGround)
+    renderBindings[34] = { 34u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo renderLayoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    renderLayoutInfo.bindingCount = 31u;
+    renderLayoutInfo.bindingCount = 35u;
     renderLayoutInfo.pBindings = renderBindings;
     check(vkCreateDescriptorSetLayout(g_device, &renderLayoutInfo, nullptr,
         &g_volumetricCloudRenderSetLayout), "volumetric cloud render set layout failed");
         RTLogFlushed("[VOLCLOUD] passed check at L39846");
 
-    VkDescriptorSetLayoutBinding resolveBindings[6]{};
+    VkDescriptorSetLayoutBinding resolveBindings[7]{};
     resolveBindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     for(uint32_t i = 1u; i < 5u; ++i)
@@ -1982,16 +2016,18 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     }
     resolveBindings[5] = { 5u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    resolveBindings[6] = { 6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo resolveLayoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    resolveLayoutInfo.bindingCount = 6u;
+    resolveLayoutInfo.bindingCount = 7u;
     resolveLayoutInfo.pBindings = resolveBindings;
     check(vkCreateDescriptorSetLayout(g_device, &resolveLayoutInfo, nullptr,
         &g_volumetricCloudResolveSetLayout), "volumetric cloud resolve set layout failed");
         RTLogFlushed("[VOLCLOUD] passed check at L39864");
 
-    VkDescriptorSetLayoutBinding compositeBindings[7]{};
+    VkDescriptorSetLayoutBinding compositeBindings[12]{};
     compositeBindings[0] = { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     compositeBindings[1] = { 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
@@ -2006,10 +2042,15 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     compositeBindings[6] = { 6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    for(uint32_t i = 7u; i < 12u; ++i)
+    {
+        compositeBindings[i] = { i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+            VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    }
     VkDescriptorSetLayoutCreateInfo compositeLayoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    compositeLayoutInfo.bindingCount = 7u;
+    compositeLayoutInfo.bindingCount = 12u;
     compositeLayoutInfo.pBindings = compositeBindings;
     check(vkCreateDescriptorSetLayout(g_device, &compositeLayoutInfo, nullptr,
         &g_volumetricCloudCompositeSetLayout), "volumetric cloud composite set layout failed");
@@ -2044,8 +2085,8 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     VkDescriptorPoolSize poolSizes[5] = {
         { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4u },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6u },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 40u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 20u },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u }
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -2173,6 +2214,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     {
         v3WeatherInfo.sampler = g_cloudV4AtlasSampler;
         v3WeatherInfo.imageView = g_cloudV4AtlasView;
+        v3WeatherInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     }
 
     VkDescriptorImageInfo cloudBaseNoiseInfo{};
@@ -2211,6 +2253,13 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     cloudDepthInfo.sampler = g_volumetricCloudSampler;
     cloudDepthInfo.imageView = g_volumetricCloudDepthView;
     cloudDepthInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorImageInfo cloudResolvedDepthStorageInfo{};
+    cloudResolvedDepthStorageInfo.imageView = g_volumetricCloudResolvedDepthView;
+    cloudResolvedDepthStorageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorImageInfo cloudResolvedDepthSamplerInfo{};
+    cloudResolvedDepthSamplerInfo.sampler = g_volumetricCloudSampler;
+    cloudResolvedDepthSamplerInfo.imageView = g_volumetricCloudResolvedDepthView;
+    cloudResolvedDepthSamplerInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkDescriptorImageInfo cloudHistoryDepthInfo{};
     cloudHistoryDepthInfo.sampler = g_volumetricCloudSampler;
     cloudHistoryDepthInfo.imageView = g_volumetricCloudHistoryDepthView;
@@ -2269,10 +2318,27 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     const bool skyLutReady = (g_skyScatteringView != VK_NULL_HANDLE &&
         g_skyAtmosphereSampler != VK_NULL_HANDLE &&
         g_skyScatteringLayout == VK_IMAGE_LAYOUT_GENERAL);
-    skyLutInfo.sampler = skyLutReady ? g_skyAtmosphereSampler : v3WeatherInfo.sampler;
-    skyLutInfo.imageView = skyLutReady ? g_skyScatteringView : v3WeatherInfo.imageView;
+    skyLutInfo.sampler = skyLutReady ? g_skyAtmosphereSampler : shapeInfo.sampler;
+    skyLutInfo.imageView = skyLutReady ? g_skyScatteringView : shapeInfo.imageView;
     skyLutInfo.imageLayout = skyLutReady ? VK_IMAGE_LAYOUT_GENERAL
         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo hilTransLutInfo{};
+    const bool hilTransReady = (g_hilTransmittanceView != VK_NULL_HANDLE &&
+        g_hilLutSampler != VK_NULL_HANDLE);
+    hilTransLutInfo.sampler = hilTransReady ? g_hilLutSampler : shapeInfo.sampler;
+    hilTransLutInfo.imageView = hilTransReady ? g_hilTransmittanceView : shapeInfo.imageView;
+    hilTransLutInfo.imageLayout = hilTransReady ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo skyAerialLutInfo{};
+    const bool skyAerialReady = (g_skyAerialView != VK_NULL_HANDLE &&
+        g_hilLutSampler != VK_NULL_HANDLE &&
+        g_skyAerialLayout == VK_IMAGE_LAYOUT_GENERAL);
+    skyAerialLutInfo.sampler = skyAerialReady ? g_hilLutSampler : shapeInfo.sampler;
+    skyAerialLutInfo.imageView = skyAerialReady ? g_skyAerialView : shapeInfo.imageView;
+    skyAerialLutInfo.imageLayout = skyAerialReady ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo msCacheInitInfo = shapeInfo;
+    VkDescriptorImageInfo froxel1InitInfo = shapeInfo;
     VkWriteDescriptorSet writes[64]{};
     writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         g_volumetricCloudRenderSet, 0u, 0u, 1u,
@@ -2345,7 +2411,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &aeStateInfo, nullptr };
     writes[22] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         g_volumetricCloudCompositeSet, 5u, 0u, 1u,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudDepthInfo, nullptr, nullptr };
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudResolvedDepthSamplerInfo, nullptr, nullptr };
     writes[23] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         g_volumetricCloudCompositeSet, 6u, 0u, 1u,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dlssOutputStorageInfo, nullptr, nullptr };
@@ -2383,6 +2449,36 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         g_volumetricCloudRenderSet, 29u, 0u, 1u,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &skyLutInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudRenderSet, 31u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hilTransLutInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudRenderSet, 32u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &skyAerialLutInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudRenderSet, 33u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &msCacheInitInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudRenderSet, 34u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &froxel1InitInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudResolveSet, 6u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cloudResolvedDepthStorageInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudCompositeSet, 7u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &v3WeatherInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudCompositeSet, 8u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudBaseNoiseInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudCompositeSet, 9u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &v3CurlInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudCompositeSet, 10u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &skyLutInfo, nullptr, nullptr };
+    writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+        g_volumetricCloudCompositeSet, 11u, 0u, 1u,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hilTransLutInfo, nullptr, nullptr };
     if(fogDynamicLightInfo.buffer != VK_NULL_HANDLE)
     {
         writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
@@ -2673,6 +2769,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     g_volumetricCloudHistoryLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudResolvedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_volumetricCloudResolvedDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudHistoryDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudHistoryNeedsClear.store(true);
     g_cloudFogLightSetBound = VK_NULL_HANDLE;
@@ -3445,7 +3542,8 @@ namespace
                 ? g_cloudV4AtlasSampler : g_cloudBaseNoiseSampler;
             weatherInfo.imageView = g_cloudV4AtlasView
                 ? g_cloudV4AtlasView : g_cloudBaseNoiseView;
-            weatherInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            weatherInfo.imageLayout = g_cloudV4AtlasView
+                ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
             VkDescriptorImageInfo baseInfo{};
             baseInfo.sampler = g_cloudV4BaseView
@@ -4537,7 +4635,11 @@ namespace
         if(g_volumetricCloudRenderSet == VK_NULL_HANDLE ||
            g_skyScatteringView == VK_NULL_HANDLE ||
            g_skyAtmosphereSampler == VK_NULL_HANDLE ||
-           g_skyScatteringLayout != VK_IMAGE_LAYOUT_GENERAL)
+           g_skyScatteringLayout != VK_IMAGE_LAYOUT_GENERAL ||
+           g_hilTransmittanceView == VK_NULL_HANDLE ||
+           g_skyAerialView == VK_NULL_HANDLE ||
+           g_skyAerialLayout != VK_IMAGE_LAYOUT_GENERAL ||
+           g_hilLutSampler == VK_NULL_HANDLE)
         {
             return;
         }
@@ -4554,13 +4656,39 @@ namespace
         skyLutInfo.imageView = g_skyScatteringView;
         skyLutInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-        VkWriteDescriptorSet skyLutWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        skyLutWrite.dstSet = g_volumetricCloudRenderSet;
-        skyLutWrite.dstBinding = 29u;
-        skyLutWrite.descriptorCount = 1u;
-        skyLutWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        skyLutWrite.pImageInfo = &skyLutInfo;
-        vkUpdateDescriptorSets(g_device, 1u, &skyLutWrite, 0u, nullptr);
+        VkDescriptorImageInfo transInfo{};
+        transInfo.sampler = g_hilLutSampler;
+        transInfo.imageView = g_hilTransmittanceView;
+        transInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+        VkDescriptorImageInfo aerialInfo{};
+        aerialInfo.sampler = g_hilLutSampler;
+        aerialInfo.imageView = g_skyAerialView;
+        aerialInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+        VkWriteDescriptorSet skyWrites[3]{};
+        skyWrites[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_volumetricCloudRenderSet, 29u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &skyLutInfo, nullptr, nullptr };
+        skyWrites[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_volumetricCloudRenderSet, 31u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &transInfo, nullptr, nullptr };
+        skyWrites[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_volumetricCloudRenderSet, 32u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &aerialInfo, nullptr, nullptr };
+        vkUpdateDescriptorSets(g_device, 3u, skyWrites, 0u, nullptr);
+
+        if(g_volumetricCloudCompositeSet != VK_NULL_HANDLE)
+        {
+            VkWriteDescriptorSet compSkyWrites[2]{};
+            compSkyWrites[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                g_volumetricCloudCompositeSet, 10u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &skyLutInfo, nullptr, nullptr };
+            compSkyWrites[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                g_volumetricCloudCompositeSet, 11u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &transInfo, nullptr, nullptr };
+            vkUpdateDescriptorSets(g_device, 2u, compSkyWrites, 0u, nullptr);
+        }
 
         g_cloudSkyLutBoundSet = g_volumetricCloudRenderSet;
         g_cloudSkyLutBoundView = g_skyScatteringView;
@@ -4843,6 +4971,646 @@ static bool godRayHazePassEnabled()
     return legacy;
 }
 
+namespace
+{
+    constexpr uint32_t GTA6_CLIP_XZ = 96u;
+    constexpr uint32_t GTA6_CLIP_Y = 24u;
+    constexpr uint32_t GTA6_CLIP_Y2 = 48u;
+    constexpr uint32_t GTA6_RES_XZ = 48u;
+    constexpr uint32_t GTA6_RES_Y = 12u;
+    constexpr uint32_t GTA6_RES_Y2 = 24u;
+    constexpr uint32_t GTA6_RES_VOXELS_PER_CASCADE = GTA6_RES_XZ * GTA6_RES_Y * GTA6_RES_XZ;
+
+    struct CloudClipmapPush
+    {
+        uint32_t sliceStartZ;
+        uint32_t sliceCountZ;
+        uint32_t cascadeMask;
+        uint32_t pad0;
+    };
+
+    struct CloudResidualPush
+    {
+        uint32_t batchOffset;
+        uint32_t totalVoxels;
+        uint32_t frameSeed;
+        uint32_t pad0;
+    };
+
+    VkDescriptorSetLayout g_cloudGta6MapSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool g_cloudGta6MapPool = VK_NULL_HANDLE;
+    VkDescriptorSet g_cloudGta6MapSet = VK_NULL_HANDLE;
+    VkPipelineLayout g_cloudGta6MapPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline g_cloudGta6MapPipeline = VK_NULL_HANDLE;
+    bool g_cloudGta6MapFailed = false;
+
+    VkImage g_cloudMsCacheImage = VK_NULL_HANDLE;
+    VkDeviceMemory g_cloudMsCacheMemory = VK_NULL_HANDLE;
+    VkImageView g_cloudMsCacheView = VK_NULL_HANDLE;
+    VkImage g_cloudFroxel1Image = VK_NULL_HANDLE;
+    VkDeviceMemory g_cloudFroxel1Memory = VK_NULL_HANDLE;
+    VkImageView g_cloudFroxel1View = VK_NULL_HANDLE;
+    VkSampler g_cloudMsCacheSampler = VK_NULL_HANDLE;
+    VkBuffer g_cloudNeuralMsWeightsBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory g_cloudNeuralMsWeightsMemory = VK_NULL_HANDLE;
+    VkDescriptorSetLayout g_cloudMsCacheSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool g_cloudMsCachePool = VK_NULL_HANDLE;
+    VkDescriptorSet g_cloudMsCacheSet = VK_NULL_HANDLE;
+    VkPipelineLayout g_cloudMsCachePipelineLayout = VK_NULL_HANDLE;
+    VkPipeline g_cloudMsCachePipeline = VK_NULL_HANDLE;
+    bool g_cloudMsCacheFailed = false;
+    bool g_cloudMsCacheLayoutReady = false;
+    VkDescriptorSet g_cloudMsCacheBoundSet = VK_NULL_HANDLE;
+    uint64_t g_cloudMsCacheBoundGen = 0u;
+
+    VkImage g_cloudOnlineResidualImage = VK_NULL_HANDLE;
+    VkDeviceMemory g_cloudOnlineResidualMemory = VK_NULL_HANDLE;
+    VkImageView g_cloudOnlineResidualView = VK_NULL_HANDLE;
+    VkSampler g_cloudOnlineResidualSampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout g_cloudOnlineResidualSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool g_cloudOnlineResidualPool = VK_NULL_HANDLE;
+    VkDescriptorSet g_cloudOnlineResidualSet = VK_NULL_HANDLE;
+    VkPipelineLayout g_cloudOnlineResidualPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline g_cloudOnlineResidualPipeline = VK_NULL_HANDLE;
+    bool g_cloudOnlineResidualFailed = false;
+    bool g_cloudOnlineResidualLayoutReady = false;
+    std::atomic<bool> g_cloudOnlineResidualNeedsClear{true};
+    uint32_t g_cloudOnlineResidualBatchOffset = 0u;
+
+    bool createCloudGta6MapPass()
+    {
+        if(g_cloudGta6MapPipeline != VK_NULL_HANDLE)
+        {
+            return true;
+        }
+        if(g_cloudGta6MapFailed || g_device == VK_NULL_HANDLE ||
+           g_cameraUboBuffer == VK_NULL_HANDLE || g_cloudV4AtlasView == VK_NULL_HANDLE)
+        {
+            return false;
+        }
+        try
+        {
+            VkDescriptorSetLayoutBinding bindings[2]{};
+            bindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[1] = { 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            layoutInfo.bindingCount = 2u;
+            layoutInfo.pBindings = bindings;
+            check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr, &g_cloudGta6MapSetLayout),
+                "gta6 cloud map set layout failed");
+
+            VkDescriptorPoolSize poolSizes[2] = {
+                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u },
+                { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u }
+            };
+            VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+            poolInfo.maxSets = 1u;
+            poolInfo.poolSizeCount = 2u;
+            poolInfo.pPoolSizes = poolSizes;
+            check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &g_cloudGta6MapPool),
+                "gta6 cloud map pool failed");
+
+            VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            allocInfo.descriptorPool = g_cloudGta6MapPool;
+            allocInfo.descriptorSetCount = 1u;
+            allocInfo.pSetLayouts = &g_cloudGta6MapSetLayout;
+            check(vkAllocateDescriptorSets(g_device, &allocInfo, &g_cloudGta6MapSet),
+                "gta6 cloud map set allocate failed");
+
+            VkDescriptorBufferInfo camInfo{ g_cameraUboBuffer, 0u, sizeof(CameraUBO) };
+            VkDescriptorImageInfo outInfo{ VK_NULL_HANDLE, g_cloudV4AtlasView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet writes[2]{};
+            writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudGta6MapSet, 0u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr };
+            writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudGta6MapSet, 1u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr };
+            vkUpdateDescriptorSets(g_device, 2u, writes, 0u, nullptr);
+
+            const std::vector<uint8_t> code = loadSpv("shaders/cloud_gta6_map.comp.spv");
+            VkShaderModule shader = createShaderModule(g_device, code);
+
+            VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+            plInfo.setLayoutCount = 1u;
+            plInfo.pSetLayouts = &g_cloudGta6MapSetLayout;
+            check(vkCreatePipelineLayout(g_device, &plInfo, nullptr, &g_cloudGta6MapPipelineLayout),
+                "gta6 cloud map pipeline layout failed");
+
+            VkComputePipelineCreateInfo cpInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+            cpInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
+                VK_SHADER_STAGE_COMPUTE_BIT, shader, "main", nullptr };
+            cpInfo.layout = g_cloudGta6MapPipelineLayout;
+            check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &cpInfo, nullptr, &g_cloudGta6MapPipeline),
+                "gta6 cloud map pipeline failed");
+            vkDestroyShaderModule(g_device, shader, nullptr);
+
+            RTLog("[CLOUD GTA6] dynamic CloudMap pass ready (512x512)");
+            return true;
+        }
+        catch(...)
+        {
+            RTLog("[CLOUD GTA6] dynamic CloudMap pass creation failed");
+            g_cloudGta6MapFailed = true;
+            return false;
+        }
+    }
+
+    void recordCloudGta6Map(VkCommandBuffer cmd)
+    {
+        if(cmd == VK_NULL_HANDLE || !createCloudGta6MapPass())
+        {
+            return;
+        }
+
+        VkImageMemoryBarrier preBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        preBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        preBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        preBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        preBarrier.image = g_cloudV4AtlasImage;
+        preBarrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+        preBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        preBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &preBarrier);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_cloudGta6MapPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+            g_cloudGta6MapPipelineLayout, 0u, 1u, &g_cloudGta6MapSet, 0u, nullptr);
+        vkCmdDispatch(cmd, (CLOUD_V4_ATLAS_SIZE + 7u) / 8u, (CLOUD_V4_ATLAS_SIZE + 7u) / 8u, 1u);
+
+        preBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        preBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &preBarrier);
+    }
+
+    bool createCloudMsCachePass()
+    {
+        if(g_cloudMsCachePipeline != VK_NULL_HANDLE)
+        {
+            return true;
+        }
+        if(g_cloudMsCacheFailed || g_device == VK_NULL_HANDLE ||
+           g_cameraUboBuffer == VK_NULL_HANDLE || g_cloudV4AtlasView == VK_NULL_HANDLE ||
+           g_cloudV4BaseView == VK_NULL_HANDLE || g_cloudV4WorleyView == VK_NULL_HANDLE)
+        {
+            return false;
+        }
+        try
+        {
+            auto allocBind3D = [](VkImage img, VkDeviceMemory& mem, VkImageView& view, const char* label)
+            {
+                VkMemoryRequirements req{};
+                vkGetImageMemoryRequirements(g_device, img, &req);
+                VkMemoryAllocateInfo memAlloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                memAlloc.allocationSize = req.size;
+                memAlloc.memoryTypeIndex = findMemoryType(g_physicalDevice, req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                check(vkAllocateMemory(g_device, &memAlloc, nullptr, &mem), label);
+                check(vkBindImageMemory(g_device, img, mem, 0u), label);
+
+                VkImageViewCreateInfo viewInfo{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                viewInfo.image = img;
+                viewInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
+                viewInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+                check(vkCreateImageView(g_device, &viewInfo, nullptr, &view), label);
+            };
+
+            VkImageCreateInfo imgInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+            imgInfo.imageType = VK_IMAGE_TYPE_3D;
+            imgInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            imgInfo.extent = { GTA6_CLIP_XZ, GTA6_CLIP_Y2, GTA6_CLIP_XZ };
+            imgInfo.mipLevels = 1u;
+            imgInfo.arrayLayers = 1u;
+            imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+            imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+            imgInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            check(vkCreateImage(g_device, &imgInfo, nullptr, &g_cloudMsCacheImage),
+                "clipmap light0 image failed");
+            check(vkCreateImage(g_device, &imgInfo, nullptr, &g_cloudFroxel1Image),
+                "clipmap light1 image failed");
+            allocBind3D(g_cloudMsCacheImage, g_cloudMsCacheMemory, g_cloudMsCacheView, "clipmap light0");
+            allocBind3D(g_cloudFroxel1Image, g_cloudFroxel1Memory, g_cloudFroxel1View, "clipmap light1");
+
+            VkImageCreateInfo resInfo = imgInfo;
+            resInfo.extent = { GTA6_RES_XZ, GTA6_RES_Y2, GTA6_RES_XZ };
+            resInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            check(vkCreateImage(g_device, &resInfo, nullptr, &g_cloudOnlineResidualImage),
+                "online residual image failed");
+            allocBind3D(g_cloudOnlineResidualImage, g_cloudOnlineResidualMemory, g_cloudOnlineResidualView, "online residual");
+
+            VkSamplerCreateInfo sampInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+            sampInfo.magFilter = VK_FILTER_LINEAR;
+            sampInfo.minFilter = VK_FILTER_LINEAR;
+            sampInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            sampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            sampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            sampInfo.maxLod = 1.0f;
+            check(vkCreateSampler(g_device, &sampInfo, nullptr, &g_cloudMsCacheSampler),
+                "clipmap light sampler failed");
+            check(vkCreateSampler(g_device, &sampInfo, nullptr, &g_cloudOnlineResidualSampler),
+                "online residual sampler failed");
+
+            const CloudFroxelNeuralWeightsUbo nnWeights = getTrainedFroxelNeuralWeights();
+            uploadDeviceLocalBufferOnce(
+                &nnWeights,
+                sizeof(CloudFroxelNeuralWeightsUbo),
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                g_cloudNeuralMsWeightsBuffer,
+                g_cloudNeuralMsWeightsMemory
+            );
+
+            VkDescriptorSetLayoutBinding bindings[8]{};
+            bindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[1] = { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[2] = { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[3] = { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[4] = { 4u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[5] = { 5u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[6] = { 6u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            bindings[7] = { 7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+            VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            layoutInfo.bindingCount = 8u;
+            layoutInfo.pBindings = bindings;
+            check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr, &g_cloudMsCacheSetLayout),
+                "clipmap light set layout failed");
+
+            VkDescriptorPoolSize poolSizes[3] = {
+                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u },
+                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u },
+                { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u }
+            };
+            VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+            poolInfo.maxSets = 1u;
+            poolInfo.poolSizeCount = 3u;
+            poolInfo.pPoolSizes = poolSizes;
+            check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &g_cloudMsCachePool),
+                "clipmap light pool failed");
+
+            VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            allocInfo.descriptorPool = g_cloudMsCachePool;
+            allocInfo.descriptorSetCount = 1u;
+            allocInfo.pSetLayouts = &g_cloudMsCacheSetLayout;
+            check(vkAllocateDescriptorSets(g_device, &allocInfo, &g_cloudMsCacheSet),
+                "clipmap light set allocate failed");
+
+            VkDescriptorBufferInfo camInfo{ g_cameraUboBuffer, 0u, sizeof(CameraUBO) };
+            VkDescriptorImageInfo mapInfo{ g_cloudV4AtlasSampler, g_cloudV4AtlasView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo baseInfo{ g_cloudV4BaseSampler, g_cloudV4BaseView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo detailInfo{ g_cloudV4WorleySampler, g_cloudV4WorleyView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo out0Info{ VK_NULL_HANDLE, g_cloudMsCacheView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo out1Info{ VK_NULL_HANDLE, g_cloudFroxel1View, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo nnWeightsInfo{ g_cloudNeuralMsWeightsBuffer, 0u, sizeof(CloudFroxelNeuralWeightsUbo) };
+            VkDescriptorImageInfo resTexInfo{ g_cloudOnlineResidualSampler, g_cloudOnlineResidualView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet writes[8]{};
+            writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 0u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr };
+            writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 1u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mapInfo, nullptr, nullptr };
+            writes[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 2u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &baseInfo, nullptr, nullptr };
+            writes[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 3u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &detailInfo, nullptr, nullptr };
+            writes[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 4u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out0Info, nullptr, nullptr };
+            writes[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 5u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out1Info, nullptr, nullptr };
+            writes[6] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 6u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &nnWeightsInfo, nullptr };
+            writes[7] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudMsCacheSet, 7u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &resTexInfo, nullptr, nullptr };
+            vkUpdateDescriptorSets(g_device, 8u, writes, 0u, nullptr);
+
+            const std::vector<uint8_t> code = loadSpv("shaders/cloud_gta6_ms_cache.comp.spv");
+            VkShaderModule shader = createShaderModule(g_device, code);
+
+            VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(CloudClipmapPush) };
+            VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+            plInfo.setLayoutCount = 1u;
+            plInfo.pSetLayouts = &g_cloudMsCacheSetLayout;
+            plInfo.pushConstantRangeCount = 1u;
+            plInfo.pPushConstantRanges = &pushRange;
+            check(vkCreatePipelineLayout(g_device, &plInfo, nullptr, &g_cloudMsCachePipelineLayout),
+                "clipmap light pipeline layout failed");
+
+            VkComputePipelineCreateInfo cpInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+            cpInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
+                VK_SHADER_STAGE_COMPUTE_BIT, shader, "main", nullptr };
+            cpInfo.layout = g_cloudMsCachePipelineLayout;
+            check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &cpInfo, nullptr, &g_cloudMsCachePipeline),
+                "clipmap light pipeline failed");
+            vkDestroyShaderModule(g_device, shader, nullptr);
+
+            // Online Monte Carlo Residual Correction pass (48x24x48, 4,096 voxels/frame)
+            try
+            {
+                VkDescriptorSetLayoutBinding resBindings[6]{};
+                resBindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+                resBindings[1] = { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+                resBindings[2] = { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+                resBindings[3] = { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+                resBindings[4] = { 4u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+                resBindings[5] = { 5u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+                VkDescriptorSetLayoutCreateInfo resLayoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+                resLayoutInfo.bindingCount = 6u;
+                resLayoutInfo.pBindings = resBindings;
+                check(vkCreateDescriptorSetLayout(g_device, &resLayoutInfo, nullptr, &g_cloudOnlineResidualSetLayout),
+                    "online residual set layout failed");
+
+                VkDescriptorPoolSize resPoolSizes[3] = {
+                    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u },
+                    { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3u },
+                    { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u }
+                };
+                VkDescriptorPoolCreateInfo resPoolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+                resPoolInfo.maxSets = 1u;
+                resPoolInfo.poolSizeCount = 3u;
+                resPoolInfo.pPoolSizes = resPoolSizes;
+                check(vkCreateDescriptorPool(g_device, &resPoolInfo, nullptr, &g_cloudOnlineResidualPool),
+                    "online residual pool failed");
+
+                VkDescriptorSetAllocateInfo resAllocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+                resAllocInfo.descriptorPool = g_cloudOnlineResidualPool;
+                resAllocInfo.descriptorSetCount = 1u;
+                resAllocInfo.pSetLayouts = &g_cloudOnlineResidualSetLayout;
+                check(vkAllocateDescriptorSets(g_device, &resAllocInfo, &g_cloudOnlineResidualSet),
+                    "online residual set allocate failed");
+
+                VkDescriptorImageInfo resStorageInfo{ VK_NULL_HANDLE, g_cloudOnlineResidualView, VK_IMAGE_LAYOUT_GENERAL };
+                VkWriteDescriptorSet resWrites[6]{};
+                resWrites[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudOnlineResidualSet, 0u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr };
+                resWrites[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudOnlineResidualSet, 1u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mapInfo, nullptr, nullptr };
+                resWrites[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudOnlineResidualSet, 2u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &baseInfo, nullptr, nullptr };
+                resWrites[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudOnlineResidualSet, 3u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &detailInfo, nullptr, nullptr };
+                resWrites[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudOnlineResidualSet, 4u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &resStorageInfo, nullptr, nullptr };
+                resWrites[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudOnlineResidualSet, 5u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &nnWeightsInfo, nullptr };
+                vkUpdateDescriptorSets(g_device, 6u, resWrites, 0u, nullptr);
+
+                const std::vector<uint8_t> resCode = loadSpv("shaders/cloud_online_residual.comp.spv");
+                VkShaderModule resShader = createShaderModule(g_device, resCode);
+                VkPushConstantRange resPushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(CloudResidualPush) };
+                VkPipelineLayoutCreateInfo resPlInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+                resPlInfo.setLayoutCount = 1u;
+                resPlInfo.pSetLayouts = &g_cloudOnlineResidualSetLayout;
+                resPlInfo.pushConstantRangeCount = 1u;
+                resPlInfo.pPushConstantRanges = &resPushRange;
+                check(vkCreatePipelineLayout(g_device, &resPlInfo, nullptr, &g_cloudOnlineResidualPipelineLayout),
+                    "online residual pipeline layout failed");
+
+                VkComputePipelineCreateInfo resCpInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+                resCpInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
+                    VK_SHADER_STAGE_COMPUTE_BIT, resShader, "main", nullptr };
+                resCpInfo.layout = g_cloudOnlineResidualPipelineLayout;
+                check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &resCpInfo, nullptr, &g_cloudOnlineResidualPipeline),
+                    "online residual pipeline failed");
+                vkDestroyShaderModule(g_device, resShader, nullptr);
+
+                g_cloudOnlineResidualLayoutReady = false;
+                g_cloudOnlineResidualNeedsClear.store(true, std::memory_order_relaxed);
+                RTLog("[CLOUD ONLINE] 48x24x48 MC Residual EMA pass ready (4096 voxels/frame x 2 rays)");
+            }
+            catch(...)
+            {
+                RTLog("[CLOUD ONLINE] residual pass creation failed; continuing with offline MLP only");
+                g_cloudOnlineResidualFailed = true;
+            }
+
+            g_cloudMsCacheLayoutReady = false;
+            g_cloudMsCacheReady.store(false, std::memory_order_relaxed);
+            g_cloudMsCacheNeedsFullRebuild.store(true, std::memory_order_relaxed);
+            RTLog("[CLOUD CLIPMAP] 96x48x96 World-Space 2-Cascade Light Field ready (160m/640m, 0 rotation slide)");
+            return true;
+        }
+        catch(...)
+        {
+            RTLog("[CLOUD GTA6] 3D Multi-Scattering Cache creation failed");
+            g_cloudMsCacheFailed = true;
+            return false;
+        }
+    }
+
+    void syncCloudMsCacheDescriptor()
+    {
+        if(g_cloudMsCacheView == VK_NULL_HANDLE || g_cloudFroxel1View == VK_NULL_HANDLE ||
+           g_cloudMsCacheSampler == VK_NULL_HANDLE || g_volumetricCloudRenderSet == VK_NULL_HANDLE)
+        {
+            return;
+        }
+        if(g_cloudMsCacheBoundSet != g_volumetricCloudRenderSet ||
+           g_cloudMsCacheBoundGen != g_volumetricCloudSetGeneration)
+        {
+            VkDescriptorImageInfo info0{ g_cloudMsCacheSampler, g_cloudMsCacheView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo info1{ g_cloudMsCacheSampler, g_cloudFroxel1View, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet writes[2]{};
+            writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                g_volumetricCloudRenderSet, 33u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &info0, nullptr, nullptr };
+            writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                g_volumetricCloudRenderSet, 34u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &info1, nullptr, nullptr };
+            vkUpdateDescriptorSets(g_device, 2u, writes, 0u, nullptr);
+            g_cloudMsCacheBoundSet = g_volumetricCloudRenderSet;
+            g_cloudMsCacheBoundGen = g_volumetricCloudSetGeneration;
+        }
+    }
+
+    void recordCloudGta6MsCache(VkCommandBuffer cmd)
+    {
+        if(cmd == VK_NULL_HANDLE || !createCloudMsCachePass())
+        {
+            return;
+        }
+        syncCloudMsCacheDescriptor();
+
+        if(g_cloudOnlineResidualImage != VK_NULL_HANDLE)
+        {
+            if(!g_cloudOnlineResidualLayoutReady || g_cloudOnlineResidualNeedsClear.exchange(false))
+            {
+                VkImageMemoryBarrier resClearBar{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+                resClearBar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                resClearBar.oldLayout = g_cloudOnlineResidualLayoutReady ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                resClearBar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                resClearBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                resClearBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                resClearBar.image = g_cloudOnlineResidualImage;
+                resClearBar.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+                resClearBar.srcAccessMask = g_cloudOnlineResidualLayoutReady ? VK_ACCESS_SHADER_READ_BIT : 0u;
+                resClearBar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                vkCmdPipelineBarrier(cmd,
+                    g_cloudOnlineResidualLayoutReady ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &resClearBar);
+
+                const VkClearColorValue zeroColor{{0.0f, 0.0f, 0.0f, 0.0f}};
+                vkCmdClearColorImage(cmd, g_cloudOnlineResidualImage, VK_IMAGE_LAYOUT_GENERAL,
+                    &zeroColor, 1u, &resClearBar.subresourceRange);
+
+                resClearBar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                resClearBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                resClearBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &resClearBar);
+                g_cloudOnlineResidualLayoutReady = true;
+            }
+
+            if(!g_cloudOnlineResidualFailed && g_cloudOnlineResidualPipeline != VK_NULL_HANDLE)
+            {
+                VkImageMemoryBarrier resWriteBar{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+                resWriteBar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                resWriteBar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                resWriteBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                resWriteBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                resWriteBar.image = g_cloudOnlineResidualImage;
+                resWriteBar.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+                resWriteBar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                resWriteBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &resWriteBar);
+
+                CloudResidualPush resPush{};
+                resPush.batchOffset = g_cloudOnlineResidualBatchOffset;
+                resPush.totalVoxels = GTA6_RES_VOXELS_PER_CASCADE;
+                resPush.frameSeed = static_cast<uint32_t>(g_perfL10FrameSerial * 1664525u + 1013904223u);
+                g_cloudOnlineResidualBatchOffset =
+                    (g_cloudOnlineResidualBatchOffset + 2048u) % GTA6_RES_VOXELS_PER_CASCADE;
+
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_cloudOnlineResidualPipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    g_cloudOnlineResidualPipelineLayout, 0u, 1u, &g_cloudOnlineResidualSet, 0u, nullptr);
+                vkCmdPushConstants(cmd, g_cloudOnlineResidualPipelineLayout,
+                    VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(resPush), &resPush);
+                vkCmdDispatch(cmd, 64u, 1u, 1u);
+
+                resWriteBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                resWriteBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &resWriteBar);
+            }
+        }
+
+        VkImageMemoryBarrier barriers[2]{};
+        barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barriers[0].oldLayout = g_cloudMsCacheLayoutReady ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barriers[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[0].image = g_cloudMsCacheImage;
+        barriers[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+        barriers[0].srcAccessMask = g_cloudMsCacheLayoutReady ? VK_ACCESS_SHADER_READ_BIT : 0u;
+        barriers[0].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barriers[1] = barriers[0];
+        barriers[1].image = g_cloudFroxel1Image;
+        vkCmdPipelineBarrier(cmd,
+            g_cloudMsCacheLayoutReady ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 2u, barriers);
+
+        const bool fullRebuild = !g_cloudMsCacheLayoutReady ||
+            g_cloudMsCacheNeedsFullRebuild.exchange(false, std::memory_order_relaxed);
+        CloudClipmapPush push{};
+        push.sliceCountZ = fullRebuild ? GTA6_CLIP_XZ : (GTA6_CLIP_XZ / 4u);
+        push.sliceStartZ = fullRebuild ? 0u : ((static_cast<uint32_t>(g_perfL10FrameSerial) & 3u) * push.sliceCountZ);
+        push.cascadeMask = 3u;
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_cloudMsCachePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+            g_cloudMsCachePipelineLayout, 0u, 1u, &g_cloudMsCacheSet, 0u, nullptr);
+        vkCmdPushConstants(cmd, g_cloudMsCachePipelineLayout,
+            VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+
+        vkCmdDispatch(cmd, GTA6_CLIP_XZ / 4u, GTA6_CLIP_Y2 / 4u, push.sliceCountZ / 4u);
+
+        for(uint32_t i = 0u; i < 2u; ++i)
+        {
+            barriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 2u, barriers);
+
+        g_cloudMsCacheLayoutReady = true;
+        g_cloudMsCacheReady.store(true, std::memory_order_relaxed);
+    }
+
+    void destroyCloudGta6Passes()
+    {
+        if(g_cloudGta6MapPipeline) vkDestroyPipeline(g_device, g_cloudGta6MapPipeline, nullptr);
+        if(g_cloudGta6MapPipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudGta6MapPipelineLayout, nullptr);
+        if(g_cloudGta6MapPool) vkDestroyDescriptorPool(g_device, g_cloudGta6MapPool, nullptr);
+        if(g_cloudGta6MapSetLayout) vkDestroyDescriptorSetLayout(g_device, g_cloudGta6MapSetLayout, nullptr);
+        g_cloudGta6MapPipeline = VK_NULL_HANDLE;
+        g_cloudGta6MapPipelineLayout = VK_NULL_HANDLE;
+        g_cloudGta6MapPool = VK_NULL_HANDLE;
+        g_cloudGta6MapSetLayout = VK_NULL_HANDLE;
+        g_cloudGta6MapSet = VK_NULL_HANDLE;
+        g_cloudGta6MapFailed = false;
+
+        if(g_cloudOnlineResidualPipeline) vkDestroyPipeline(g_device, g_cloudOnlineResidualPipeline, nullptr);
+        if(g_cloudOnlineResidualPipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudOnlineResidualPipelineLayout, nullptr);
+        if(g_cloudOnlineResidualPool) vkDestroyDescriptorPool(g_device, g_cloudOnlineResidualPool, nullptr);
+        if(g_cloudOnlineResidualSetLayout) vkDestroyDescriptorSetLayout(g_device, g_cloudOnlineResidualSetLayout, nullptr);
+        if(g_cloudOnlineResidualSampler) vkDestroySampler(g_device, g_cloudOnlineResidualSampler, nullptr);
+        if(g_cloudOnlineResidualView) vkDestroyImageView(g_device, g_cloudOnlineResidualView, nullptr);
+        if(g_cloudOnlineResidualImage) vkDestroyImage(g_device, g_cloudOnlineResidualImage, nullptr);
+        if(g_cloudOnlineResidualMemory) vkFreeMemory(g_device, g_cloudOnlineResidualMemory, nullptr);
+        g_cloudOnlineResidualPipeline = VK_NULL_HANDLE;
+        g_cloudOnlineResidualPipelineLayout = VK_NULL_HANDLE;
+        g_cloudOnlineResidualPool = VK_NULL_HANDLE;
+        g_cloudOnlineResidualSetLayout = VK_NULL_HANDLE;
+        g_cloudOnlineResidualSet = VK_NULL_HANDLE;
+        g_cloudOnlineResidualSampler = VK_NULL_HANDLE;
+        g_cloudOnlineResidualView = VK_NULL_HANDLE;
+        g_cloudOnlineResidualImage = VK_NULL_HANDLE;
+        g_cloudOnlineResidualMemory = VK_NULL_HANDLE;
+        g_cloudOnlineResidualFailed = false;
+        g_cloudOnlineResidualLayoutReady = false;
+        g_cloudOnlineResidualNeedsClear.store(true, std::memory_order_relaxed);
+        g_cloudOnlineResidualBatchOffset = 0u;
+
+        if(g_cloudMsCachePipeline) vkDestroyPipeline(g_device, g_cloudMsCachePipeline, nullptr);
+        if(g_cloudMsCachePipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudMsCachePipelineLayout, nullptr);
+        if(g_cloudMsCachePool) vkDestroyDescriptorPool(g_device, g_cloudMsCachePool, nullptr);
+        if(g_cloudMsCacheSetLayout) vkDestroyDescriptorSetLayout(g_device, g_cloudMsCacheSetLayout, nullptr);
+        if(g_cloudMsCacheSampler) vkDestroySampler(g_device, g_cloudMsCacheSampler, nullptr);
+        if(g_cloudMsCacheView) vkDestroyImageView(g_device, g_cloudMsCacheView, nullptr);
+        if(g_cloudMsCacheImage) vkDestroyImage(g_device, g_cloudMsCacheImage, nullptr);
+        if(g_cloudMsCacheMemory) vkFreeMemory(g_device, g_cloudMsCacheMemory, nullptr);
+        if(g_cloudFroxel1View) vkDestroyImageView(g_device, g_cloudFroxel1View, nullptr);
+        if(g_cloudFroxel1Image) vkDestroyImage(g_device, g_cloudFroxel1Image, nullptr);
+        if(g_cloudFroxel1Memory) vkFreeMemory(g_device, g_cloudFroxel1Memory, nullptr);
+        if(g_cloudNeuralMsWeightsBuffer) vkDestroyBuffer(g_device, g_cloudNeuralMsWeightsBuffer, nullptr);
+        if(g_cloudNeuralMsWeightsMemory) vkFreeMemory(g_device, g_cloudNeuralMsWeightsMemory, nullptr);
+        g_cloudMsCachePipeline = VK_NULL_HANDLE;
+        g_cloudMsCachePipelineLayout = VK_NULL_HANDLE;
+        g_cloudMsCachePool = VK_NULL_HANDLE;
+        g_cloudMsCacheSetLayout = VK_NULL_HANDLE;
+        g_cloudMsCacheSet = VK_NULL_HANDLE;
+        g_cloudMsCacheSampler = VK_NULL_HANDLE;
+        g_cloudMsCacheView = VK_NULL_HANDLE;
+        g_cloudMsCacheImage = VK_NULL_HANDLE;
+        g_cloudMsCacheMemory = VK_NULL_HANDLE;
+        g_cloudFroxel1View = VK_NULL_HANDLE;
+        g_cloudFroxel1Image = VK_NULL_HANDLE;
+        g_cloudFroxel1Memory = VK_NULL_HANDLE;
+        g_cloudNeuralMsWeightsBuffer = VK_NULL_HANDLE;
+        g_cloudNeuralMsWeightsMemory = VK_NULL_HANDLE;
+        g_cloudMsCacheFailed = false;
+        g_cloudMsCacheLayoutReady = false;
+        g_cloudMsCacheBoundSet = VK_NULL_HANDLE;
+        g_cloudMsCacheBoundGen = 0u;
+        g_cloudMsCacheReady.store(false, std::memory_order_relaxed);
+    }
+}
+
 void recordVolumetricClouds(VkCommandBuffer cmd)
 {
     // 闸门 ORION_CLOUD_SKIP_WHEN_OFF（默认开）：g_cloudEnabled=false 时跳过整条
@@ -4868,7 +5636,10 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
     if(!cloudActive)
     {
         if(cmd != VK_NULL_HANDLE &&
-           (!s_cloudWasActive || !s_cloudClearedWhileOff) &&
+           (s_cloudWasActive ||
+            !s_cloudClearedWhileOff ||
+            g_volumetricCloudResolvedLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            g_volumetricCloudDepthLayout == VK_IMAGE_LAYOUT_UNDEFINED) &&
            g_volumetricCloudResolvedImage != VK_NULL_HANDLE &&
            g_volumetricCloudDepthImage != VK_NULL_HANDLE)
         {
@@ -5075,6 +5846,14 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
 
     if(cloudActive)
     {
+        {
+            ScopedVkDebugLabel cloudMapLabel(cmd, "Clouds-Map");
+            recordCloudGta6Map(cmd);
+        }
+        {
+            ScopedVkDebugLabel cloudMsCacheLabel(cmd, "Clouds-MsCache");
+            recordCloudGta6MsCache(cmd);
+        }
         // Bake cloud shadow map BEFORE fog so volumetric shafts align with real cloud gaps.
         ScopedVkDebugLabel cloudShadowLabel(cmd, "Clouds-Shadow");
         recordCloudShadowMap(cmd);
@@ -5109,7 +5888,7 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
 
     rtCheckpoint(cmd, "cloud:terrain");
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_HEIGHT);
-    VkImageMemoryBarrier cloudBarriers[3]{};
+    VkImageMemoryBarrier cloudBarriers[4]{};
     cloudBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     cloudBarriers[0].oldLayout = g_volumetricCloudLayout;
     cloudBarriers[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -5132,15 +5911,22 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
     cloudBarriers[2].srcAccessMask = g_volumetricCloudResolvedLayout == VK_IMAGE_LAYOUT_UNDEFINED
         ? 0u : VK_ACCESS_SHADER_READ_BIT;
     cloudBarriers[2].image = g_volumetricCloudResolvedImage;
+    cloudBarriers[3] = cloudBarriers[0];
+    cloudBarriers[3].oldLayout = g_volumetricCloudResolvedDepthLayout;
+    cloudBarriers[3].srcAccessMask = g_volumetricCloudResolvedDepthLayout == VK_IMAGE_LAYOUT_UNDEFINED
+        ? 0u : VK_ACCESS_SHADER_READ_BIT;
+    cloudBarriers[3].image = g_volumetricCloudResolvedDepthImage;
     vkCmdPipelineBarrier(cmd,
         g_volumetricCloudLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
             g_volumetricCloudDepthLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-            g_volumetricCloudResolvedLayout == VK_IMAGE_LAYOUT_UNDEFINED
+            g_volumetricCloudResolvedLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+            g_volumetricCloudResolvedDepthLayout == VK_IMAGE_LAYOUT_UNDEFINED
             ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 3u, cloudBarriers);
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 4u, cloudBarriers);
     g_volumetricCloudLayout = VK_IMAGE_LAYOUT_GENERAL;
     g_volumetricCloudDepthLayout = VK_IMAGE_LAYOUT_GENERAL;
     g_volumetricCloudResolvedLayout = VK_IMAGE_LAYOUT_GENERAL;
+    g_volumetricCloudResolvedDepthLayout = VK_IMAGE_LAYOUT_GENERAL;
 
     if(g_volumetricCloudHistoryNeedsClear.exchange(false))
     {
@@ -5275,8 +6061,8 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
     copyBarriers[0].subresourceRange.levelCount = 1u;
     copyBarriers[0].subresourceRange.layerCount = 1u;
     copyBarriers[1] = copyBarriers[0];
-    copyBarriers[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    copyBarriers[1].image = g_volumetricCloudDepthImage;
+    copyBarriers[1].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    copyBarriers[1].image = g_volumetricCloudResolvedDepthImage;
     copyBarriers[2] = copyBarriers[0];
     copyBarriers[2].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
     copyBarriers[2].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -5294,7 +6080,7 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
     historyCopy.extent = {g_volumetricCloudWidth, g_volumetricCloudHeight, 1u};
     vkCmdCopyImage(cmd, g_volumetricCloudResolvedImage, VK_IMAGE_LAYOUT_GENERAL,
         g_volumetricCloudHistoryImage, VK_IMAGE_LAYOUT_GENERAL, 1u, &historyCopy);
-    vkCmdCopyImage(cmd, g_volumetricCloudDepthImage, VK_IMAGE_LAYOUT_GENERAL,
+    vkCmdCopyImage(cmd, g_volumetricCloudResolvedDepthImage, VK_IMAGE_LAYOUT_GENERAL,
         g_volumetricCloudHistoryDepthImage, VK_IMAGE_LAYOUT_GENERAL, 1u, &historyCopy);
 
     for(uint32_t i = 0u; i < 2u; ++i)
@@ -5341,19 +6127,12 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
         compositePush.splitDistance =
             cloudFarBandSplitActive() ? cloudFarBandSplitDistance() : 0.0f;
         compositePush.mode = 0.0f;
-        // 2026-11-15：白点不再从 AeState.cloudWhite 取（那会形成
-        // "云亮 → AE 压曝光 → 白点被拉大 → 云被压回白点" 的自反馈环）。
+        // 白点 = exp2(-exposureEV) × whiteScale：exposureEV 已含「自动曝光强度」
+        // （rr_ae_adapt.comp）；再补 exp2(-manualEV) 让云 shoulder 与 display 的总曝光一致。
         compositePush.whiteScale =
             (hdrOutputActive() ? AE_HDR_CLOUD_WHITE_SCALE : 1.0f) *
+            std::exp2(-g_cgExposureEV.load()) *
             g_cloudShoulderScale;
-        // 与下游曝光强度同口径。2026-11-23 起 rr_hdr_encode.comp 也改读
-        // PostPush.exposureStrength（不再用编译期常量 0.6），所以 SDR/HDR
-        // 统一走 UI 的"自动曝光强度"。ORION_CLOUD_SHOULDER_STRENGTH 仍可
-        // 强制成旧口径（1.0）做 A/B。
-        compositePush.exposureStrength =
-            g_cloudShoulderStrength >= 0.0f
-                ? g_cloudShoulderStrength
-                : g_postExposureStrength.load();
         vkCmdPushConstants(cmd, g_volumetricCloudCompositePipelineLayout,
             VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(compositePush), &compositePush);
         vkCmdDispatch(cmd, (g_rtOutputWidth + 7u) / 8u,
@@ -5976,12 +6755,8 @@ void recordCloudFarBandComposite(VkCommandBuffer cmd)
     push.mode = 1.0f;
     push.whiteScale =
         (hdrOutputActive() ? AE_HDR_CLOUD_WHITE_SCALE : 1.0f) *
+        std::exp2(-g_cgExposureEV.load()) *
         g_cloudShoulderScale;
-    // 同 compositePush 分支：HDR/SDR 都用 UI 的自动曝光强度（2026-11-23）。
-    push.exposureStrength =
-        g_cloudShoulderStrength >= 0.0f
-            ? g_cloudShoulderStrength
-            : g_postExposureStrength.load();
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
         g_volumetricCloudCompositePipeline);
@@ -6090,6 +6865,9 @@ void destroyVolumetricCloudResources()
     if(g_volumetricCloudHistoryDepthView) vkDestroyImageView(g_device, g_volumetricCloudHistoryDepthView, nullptr);
     if(g_volumetricCloudHistoryDepthImage) vkDestroyImage(g_device, g_volumetricCloudHistoryDepthImage, nullptr);
     if(g_volumetricCloudHistoryDepthMemory) vkFreeMemory(g_device, g_volumetricCloudHistoryDepthMemory, nullptr);
+    if(g_volumetricCloudResolvedDepthView) vkDestroyImageView(g_device, g_volumetricCloudResolvedDepthView, nullptr);
+    if(g_volumetricCloudResolvedDepthImage) vkDestroyImage(g_device, g_volumetricCloudResolvedDepthImage, nullptr);
+    if(g_volumetricCloudResolvedDepthMemory) vkFreeMemory(g_device, g_volumetricCloudResolvedDepthMemory, nullptr);
     if(g_volumetricCloudDepthView) vkDestroyImageView(g_device, g_volumetricCloudDepthView, nullptr);
     if(g_volumetricCloudDepthImage) vkDestroyImage(g_device, g_volumetricCloudDepthImage, nullptr);
     if(g_volumetricCloudDepthMemory) vkFreeMemory(g_device, g_volumetricCloudDepthMemory, nullptr);
@@ -6163,6 +6941,10 @@ void destroyVolumetricCloudResources()
     g_volumetricCloudHistoryLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudResolvedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_volumetricCloudResolvedDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_volumetricCloudResolvedDepthView = VK_NULL_HANDLE;
+    g_volumetricCloudResolvedDepthImage = VK_NULL_HANDLE;
+    g_volumetricCloudResolvedDepthMemory = VK_NULL_HANDLE;
     g_volumetricCloudHistoryDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_volumetricCloudHistoryNeedsClear.store(true);
     g_godRayCompositePipeline = VK_NULL_HANDLE;
@@ -6188,5 +6970,6 @@ void destroyVolumetricCloudResources()
     g_cloudSkyLutBoundGen = 0u;
     g_cloudShadowBoundSet = VK_NULL_HANDLE;
     g_cloudShadowBoundGen = 0u;
+    destroyCloudGta6Passes();
     ++g_volumetricCloudSetGeneration;
 }

@@ -1,0 +1,224 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#define ORION_K2_TRANSPORT 1
+#define ORION_K2_MATERIAL_INLINE 1
+#ifndef SECTION_VERTEX_32B
+#define SECTION_VERTEX_32B 1
+#endif
+
+layout(binding = 2, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(binding = 89, set = 0, rgba16f) uniform writeonly image2D k2DirectImage;
+
+#define gl_LaunchIDEXT gl_GlobalInvocationID
+#define gl_LaunchSizeEXT uvec3(imageSize(k2DirectImage), 1u)
+
+struct CompactSlotHeader
+{
+    uint width;
+    uint height;
+    uint depth;
+    uint mode;
+    uint activeCount;
+    uint baseElemOffset;
+    uint pad0;
+    uint pad1;
+};
+
+layout(std430, binding = 100, set = 0) buffer K2iSparseCompactSSBO
+{
+    CompactSlotHeader headers[6];
+    uint activeCoords[];
+} k2iCompact;
+
+#include "hit_payload.glsl"
+HitPayload payload;
+
+const uint RT_STATE_PURPOSE_MASK      = 0x7u;
+const uint RT_STATE_HIT_CLASS_SHIFT   = 3u;
+const uint RT_STATE_WATER_EVENT_SHIFT = 5u;
+const uint RT_STATE_GLASS_BIT         = 1u << 7u;
+const uint RT_STATE_GLASS_BOTTOM_BIT  = 1u << 8u;
+const uint RT_STATE_PROFILE_SHIFT     = 9u;
+const uint RT_STATE_CLEAR_GLASS_BIT   = 1u << 12u;
+const uint RT_STATE_PARTICLE_BIT      = 1u << 16u;
+const uint RT_STATE_GI_NO_POM_BIT     = 1u << 17u;
+const uint RT_STATE_FOLIAGE_BIT       = 1u << 18u;
+const uint RT_STATE_HAND_BIT          = 1u << 20u;
+const uint ORION_STATE_HAS_LABPBR_B_BIT = 1u << 23u;
+const uint ORION_STATE_LABPBR_B_SHIFT   = 24u;
+
+const uint RT_PURPOSE_FULL             = 0u;
+const uint RT_PURPOSE_CLASSIFY         = 1u;
+const uint RT_PURPOSE_DISTANCE_ONLY    = 2u;
+const uint RT_PURPOSE_VISIBILITY_ONLY  = 3u;
+const uint RT_PURPOSE_PASSTHROUGH      = 4u;
+const uint RT_PURPOSE_GLASS_VISIBILITY = 5u;
+const uint RT_PURPOSE_WATER_MEDIUM     = 6u;
+const uint RT_PURPOSE_PRIMARY_SKY      = 7u;
+
+const uint RT_HIT_OPAQUE              = 0u;
+const uint RT_HIT_WATER               = 1u;
+const uint RT_HIT_TRANSLUCENT         = 2u;
+
+const uint RT_WATER_NONE              = 0u;
+const uint RT_WATER_AIR_TO_WATER      = 1u;
+const uint RT_WATER_WATER_TO_AIR      = 2u;
+
+uint getRayPurpose(uint state)
+{
+    return state & RT_STATE_PURPOSE_MASK;
+}
+
+#include "water_wave_field.glsl"
+
+bool vptReadSourceVoxel(ivec3 worldBlock, out uint source)
+{
+    source = 0u;
+    return false;
+}
+#include "glass_tint_common.glsl"
+
+#include "rgen_k1_landing.glsl"
+#include "rgen_k2_material_inline.glsl"
+
+float haltonValue(uint index, uint base)
+{
+    float f = 1.0;
+    float result = 0.0;
+    uint i = index;
+    while(i > 0u)
+    {
+        f /= float(base);
+        result += f * float(i % base);
+        i /= base;
+    }
+    return result;
+}
+
+vec2 getDLSSFrameJitter(uint frameIndex)
+{
+    const uint PHASE_COUNT = 32u;
+    uint sequenceIndex = (frameIndex % PHASE_COUNT) + 1u;
+    return vec2(
+        haltonValue(sequenceIndex, 2u),
+        haltonValue(sequenceIndex, 3u)
+    ) - vec2(0.5);
+}
+
+shared uint s_wgWaterCount;
+shared uint s_wgWaterBase;
+
+void main()
+{
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_wgWaterCount = 0u;
+        s_wgWaterBase = 0u;
+    }
+    barrier();
+
+    const ivec2 size = imageSize(k2DirectImage);
+    const ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    const bool inBounds = (pixelCoord.x < size.x && pixelCoord.y < size.y);
+
+    bool isWater = false;
+
+    if(inBounds)
+    {
+        const uint linearIdx = uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x);
+        const float rtUserSpp = clamp(cam.rtSampleParams.x, 0.5, 4.0);
+        const bool rtSampleThisPixel =
+            (rtUserSpp >= 1.0) ||
+            (((uint(pixelCoord.x) + uint(pixelCoord.y)) & 1u) == (cam.frameCount & 1u));
+
+        bool wroteValidMatReuse = false;
+        if(rtSampleThisPixel)
+        {
+            vec2 dbgMotion = vec2(0.0);
+            if(ptLandingLoad(linearIdx, dbgMotion))
+            {
+                const vec2 frameJitter = getDLSSFrameJitter(cam.frameCount);
+                const vec2 pixelCenter = vec2(pixelCoord) + vec2(0.5) + frameJitter;
+                const vec2 inUV = pixelCenter / vec2(size);
+                vec2 d = inUV * 2.0 - 1.0;
+                d.y = -d.y;
+
+                const vec4 origin = cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0);
+                const vec4 target = cam.projInverse * vec4(d.x, d.y, 1.0, 1.0);
+                const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+                const float viewTargetLengthSquared = dot(viewTarget, viewTarget);
+                const vec3 rayDir = viewTargetLengthSquared > 1.0e-12
+                    ? viewTarget * inversesqrt(viewTargetLengthSquared)
+                    : vec3(0.0, 0.0, -1.0);
+                const vec4 worldDir = cam.viewInverse * vec4(rayDir, 0.0);
+
+                resolveHitMaterial(origin.xyz, worldDir.xyz);
+                if(g_hitVertexMaterialId > 0.2 && g_hitVertexMaterialId < 0.45)
+                {
+                    payload.state |= RT_STATE_FOLIAGE_BIT;
+                }
+                matReuseStore(linearIdx);
+                wroteValidMatReuse = true;
+
+                const uint hitClass = (payload.state >> RT_STATE_HIT_CLASS_SHIFT) & 0x3u;
+                if(hitClass == RT_HIT_WATER)
+                {
+                    isWater = true;
+                }
+                else
+                {
+                    imageStore(k2DirectImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+                }
+            }
+        }
+
+        // 2026-12-01 wrap-around fix: invalidate stale matReuseRecords on sky/miss/glass
+        // (and skipped checkerboard) pixels. Both tag=0 (never matches [1..255]) and
+        // hitDistance=-1.0 prevent K2-I-Compose from colliding with 255-frame-old terrain
+        // records and flashing a pulsating terrain silhouette.
+        if(!wroteValidMatReuse)
+        {
+            MatReuseRecord missSentinel;
+            missSentinel.a = uvec4(floatBitsToUint(-1.0), 0u, 0u, 0u);
+            missSentinel.b = uvec4(0u, 0u, 0u, 0u);
+            matReuseRecords[linearIdx] = missSentinel;
+        }
+    }
+
+    const uvec4 ballot = subgroupBallot(isWater);
+    uint wgSgOff = 0u;
+    const uint sgCount = subgroupBallotBitCount(ballot);
+    if(subgroupElect() && sgCount > 0u)
+    {
+        wgSgOff = atomicAdd(s_wgWaterCount, sgCount);
+    }
+    wgSgOff = subgroupBroadcastFirst(wgSgOff);
+    barrier();
+
+    if(gl_LocalInvocationIndex == 0u && s_wgWaterCount > 0u)
+    {
+        s_wgWaterBase = atomicAdd(k2iCompact.headers[0].activeCount, s_wgWaterCount);
+        const uint endCount = s_wgWaterBase + s_wgWaterCount;
+        atomicMax(k2iCompact.headers[0].width, endCount);
+    }
+    barrier();
+
+    if(isWater)
+    {
+        const uint slot = k2iCompact.headers[0].baseElemOffset + s_wgWaterBase + wgSgOff + subgroupBallotExclusiveBitCount(ballot);
+        const uint packedCoord = (uint(pixelCoord.x) & 0xFFFFu) | ((uint(pixelCoord.y) & 0xFFFFu) << 16u);
+        k2iCompact.activeCoords[slot] = packedCoord;
+    }
+}

@@ -190,6 +190,8 @@ public class LevelRendererMixin {
             CallbackInfo ci) {
         // 2026-11-09：整段 level render 的墙钟起点（含本 HEAD 内的我们的 JNI）。
         com.example.client.FrameBudget.beginLevelRender();
+        // 世界帧窗口：只有这段里的 PreparedFrame.execute* 才是可以被 RT 取代的光栅。
+        com.example.client.TerrainTakeover.beginLevelPass();
         com.example.client.LevelPhaseProbe.beginFrame();
         com.example.client.FrameBudget.beginCaptureHead();
         rtx$partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
@@ -238,6 +240,16 @@ public class LevelRendererMixin {
             SubmitNodeCollector output,
             CallbackInfo ci) {
         com.example.client.FrameBudget.endSubmitEntities();
+        // 2026-11-29：第一人称的“合成自身代理”默认关闭。
+        // 它在 submitEntities 末尾按**相机相对坐标**提交一个完整的本地玩家模型
+        // （第一人称时原版不提交自己的身体），本意只是给 RT 的反射/阴影多一个身体。
+        // 但这副身体就长在相机位置上：走路的四肢摆动、头部转向都会在视野里来回甩，
+        // 表现为“屏幕前一直有东西在乱飞”；它的贴图槽又是保留槽 128，皮肤一旦没有被
+        // 正确发布就整片色块。手部已经退出光追，这个代理没有必要继续存在。
+        if (!EntityRtCapture.SELF_PROXY_ENABLED) {
+            EntityRtCapture.disarmLocalPlayerProxyFallback();
+            return;
+        }
         var player = Minecraft.getInstance().player;
         if (player == null) {
             EntityRtCapture.disarmLocalPlayerProxyFallback();
@@ -264,7 +276,7 @@ public class LevelRendererMixin {
             this.entityRenderDispatcher.submit(
                     state, cameraState,
                     state.x - cameraPos.x(), state.y - cameraPos.y(), state.z - cameraPos.z(),
-                    poseStack, output
+                    poseStack, EntityRtCapture.isolatedNullCollector()
             );
         } finally {
             EntityRtCapture.endSyntheticLocalPlayerSubmit();
@@ -284,6 +296,7 @@ public class LevelRendererMixin {
 
         EntityRtCapture.endSyntheticLocalPlayerSubmit();
         EntityRtCapture.disarmLocalPlayerProxyFallback();
+        com.example.client.TerrainTakeover.endLevelPass();
 
         // 2026-11-09：level render 墙钟终点（第一句，保证覆盖整段）。
         com.example.client.FrameBudget.endLevelRender();

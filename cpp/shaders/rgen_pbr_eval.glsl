@@ -601,6 +601,17 @@ float computeSpecularOcclusion(
     );
 }
 
+// 2026-11-28 Batch AS: Jimenez et al. (SIGGRAPH 2016) Multi-Bounce Colored AO.
+// Returns vec3(1.0) when ao >= 1.0; preserves saturated multi-bounce tint inside crevices.
+vec3 computeMultiBounceAO(float ao, vec3 albedo)
+{
+    const float clampedAo = clamp(ao, 0.0, 1.0);
+    const vec3 a = 2.0404 * albedo - vec3(0.3324);
+    const vec3 b = -4.7951 * albedo + vec3(0.6417);
+    const vec3 c = 2.7552 * albedo + vec3(0.6903);
+    return max(vec3(clampedAo), ((clampedAo * a + b) * clampedAo + c) * clampedAo);
+}
+
 // =====================================================
 // 2026-10-16 多散射能量补偿（Kulla-Conty 近似，免 LUT）
 //
@@ -786,7 +797,7 @@ vec3 evaluatePrimaryWaterSunLighting(
 //
 // ⚠ 它们不是物理量，是美术标定基线。改数值等于改画面亮度，必须做 A/B。
 // =============================================================================
-const float BSDF_SUN_DIFFUSE_SCALE         = 1.2;   // 太阳直射漫反射（helper 路径）
+const float BSDF_SUN_DIFFUSE_SCALE         = 1.0;   // 统一物理直射标尺
 const float BSDF_LOCAL_DIFFUSE_SCALE       = 0.92;  // 本地光 / 动态光源漫反射
 const float BSDF_LOCAL_SPECULAR_SCALE      = 0.28;  // 本地光 / 动态光源镜面
 const float BSDF_LOCAL_DIFFUSE_SOFTEN      = 0.45;  // 保留历史值（当前无调用点）

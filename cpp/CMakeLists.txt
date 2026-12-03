@@ -119,7 +119,7 @@ else()
     message(STATUS "skip cloudpreview (tools/ 不在仓库内)")
 endif()
 
-# 2026-10-23 后处理离线验证器：把游戏同一份 rr_sdr_post.comp.spv 跑在 headless
+# 2026-10-23 后处理离线验证器（⚠ 2026-11-29 起仍引用已删除的 rr_sdr_post.comp.spv / 32 B push，待移植到 rr_display_post.comp）：跑在 headless
 # Vulkan compute 上，把 ACES 2.0 等色彩映射的 GPU 结果读回 CPU（tools/aces2/gputest.py）。
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/aces2/gputest.cpp)
     add_executable(aces2gputest ../tools/aces2/gputest.cpp)

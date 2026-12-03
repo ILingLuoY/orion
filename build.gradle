@@ -33,7 +33,9 @@ loom {
 			// 打开后 Java 侧会经 DiagnosticCommand 定时打 [RT MEM NMT] 摘要，用来把
 			// "进程私有提交 +40MB/s"在 JVM 内部逐类劈开（Arena/Internal/Thread/Code...）。
 			// 该参数已在目标 JDK 25 上验证可直接使用（不会导致启动失败）。
-			vmArg "-XX:NativeMemoryTracking=summary"
+			if (project.findProperty('rtxNmt') == 'true') {
+				vmArg "-XX:NativeMemoryTracking=summary"
+			}
 			// 2026-10-21 Lithium 式 palette 优化开关（默认关，跑 A/B 时用
 			// `gradlew runClient -PrtxDiagPalette=true -PrtxSectionFastFill=true`
 			// 打开；IDE 里从 gradle 启动同样生效）。
@@ -76,13 +78,23 @@ loom {
 				programArgs '--quickPlaySingleplayer', project.property('quickPlay').toString()
 			}
 
-			// 2026-11-11：可选堆上限。默认不动（保持既有性能基线）；
-			// 这张 collection 地图在默认 ~1 GB 堆下启动期偶发 OOM，功能验证时用
-			//   gradlew runClient -Pxmx=4G
-			// 注意：改堆会影响帧间隔/GC 口径，做性能 A/B 时不要带它。
-			if (project.hasProperty('xmx')) {
-				vmArg "-Xmx${project.property('xmx')}"
-			}
+			// 2026-11-28 (Batch AN P0): 固定堆 + G1GC 抗 Full GC 调优。
+			// 默认 -Xms4G -Xmx4G（消除运行期堆扩容缩容 + 16M Region 消除大区块网格 Humongous 碎片），
+			// 可用 -Pxmx=... / -Pxms=... 显式覆盖。
+			def clientXmx = project.hasProperty('xmx') ? project.property('xmx').toString() : '4G'
+			def clientXms = project.hasProperty('xms') ? project.property('xms').toString() : clientXmx
+			vmArg "-Xms${clientXms}"
+			vmArg "-Xmx${clientXmx}"
+			vmArg "-XX:+UseG1GC"
+			vmArg "-XX:+UnlockExperimentalVMOptions"
+			vmArg "-XX:G1HeapRegionSize=16M"
+			vmArg "-XX:MaxGCPauseMillis=25"
+			vmArg "-XX:G1NewSizePercent=30"
+			vmArg "-XX:G1MaxNewSizePercent=50"
+			vmArg "-XX:G1ReservePercent=20"
+			vmArg "-XX:InitiatingHeapOccupancyPercent=35"
+			vmArg "-XX:+AlwaysPreTouch"
+			vmArg "-Xlog:gc=info:file=logs/gc.log:time,level,tags:filecount=2,filesize=5M"
 		}
 
 	}
@@ -277,12 +289,19 @@ def rtxRuntimeShaderFiles = [
 		"rt_test_k2sun_ser.rgen.spv",
 		"rt_test_k2sunA.rgen.spv",
 		"rt_test_k2sunA_ser.rgen.spv",
+		"rt_test_k2water.rgen.spv",
+		"rt_test_k2water_ser.rgen.spv",
 		"rt_test_k2sunB.rgen.spv",
 		"rt_test_k2sunB_ser.rgen.spv",
 		"rt_test_k2loc.rgen.spv",
 		"rt_test_k2loc_ser.rgen.spv",
 		"rt_test_material.spv",
 		"rt_test_k1_primary.rchit.spv",
+		"rt_vis_dummy.rchit.spv",
+		"rt_vis_only.rmiss.spv",
+		"rt_secondary_gi.rchit.spv",
+		"rt_secondary.rahit.spv",
+		"rt_secondary_translucent.rahit.spv",
 		"rt_test_k1_glass.rgen.spv",
 		"rt_test_k1_glass_ser.rgen.spv",
 		"rt_test_k2loc_nee.rgen.spv",
@@ -298,6 +317,7 @@ def rtxRuntimeShaderFiles = [
 		"vpt_sparse_compact.comp.spv",
 		"vpt_sharc_compact.comp.spv",
 		"vpt_k2_mega_compact.comp.spv",
+		"rt_k2_mat_resolve.comp.spv",
 		"aces2_bake_lut.comp.spv",
 		"rt_test.rgen.spv",
 		"rt_test_ser.rgen.spv",
@@ -313,6 +333,9 @@ def rtxRuntimeShaderFiles = [
 		"volumetric_clouds.comp.spv",
 		"volumetric_cloud_resolve.comp.spv",
 		"volumetric_cloud_composite.comp.spv",
+		"cloud_gta6_map.comp.spv",
+		"cloud_gta6_ms_cache.comp.spv",
+		"cloud_online_residual.comp.spv",
 	// 2026-10-04：体积光合成 pass（1/2 分辨率 {散射,透射率} → 全分辨率深度感知
 	// 上采样并 scene*a+rgb）。漏打包 ⇒ createVolumetricCloudPipeline 里 loadSpv
 	// 抛 "Failed shader:"，整个体积云/雾/光初始化中断。
@@ -336,8 +359,7 @@ def rtxRuntimeShaderFiles = [
 		"vol_restir_visibility.comp.spv",
 		"vol_restir_integrate.comp.spv",
 		"vol_restir_composite.comp.spv",
-		"rr_sdr_post.comp.spv",
-		"rr_hdr_encode.comp.spv",
+		"rr_display_post.comp.spv",
 		"rr_ae_histogram.comp.spv",
 		"rr_ae_adapt.comp.spv",
 		"fg_ui_mask.comp.spv",

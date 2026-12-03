@@ -227,6 +227,10 @@ int mirrorBounceLimit =
 // 首次命中后按粗糙度/距离收紧的**有效**层数（见下方 pathStep==0 段）。
 uint orionGlossyRrState = orionGlossyRrSeed();
 int orionGlossyBounceLimit = mirrorBounceLimit;
+float glossyConeSpread =
+    (primarySurfaceRoughness < 0.05)
+        ? 0.0
+        : clamp(primarySurfaceRoughness * 0.35, 0.0, 0.35);
 
 #if GLOSSY_SHARC_CONTINUATION
 float glossyRoughnessPrev = clamp(primarySurfaceRoughness, 0.0, 0.99);
@@ -244,7 +248,7 @@ for(
             1.0;
 
 
-        hit.state = makeTraceState(RT_PURPOSE_FULL);
+        hit.state = makeTraceState(RT_PURPOSE_FULL) | packRayConeSpreadState(glossyConeSpread);
 
         // 2026-11-09：反射路径的视差是"每条 glossy 路径、每一步"都要付的固定税
         // （material_resolve 的 POM 判据里没有射线用途，最多 18 步 x 296 次
@@ -942,6 +946,9 @@ if(hitMaterialId <= 0.5)
 #if GLOSSY_SHARC_CONTINUATION
     glossyRoughnessPrev += chooseBounceSpecular ? bounceRoughness : 1.0;
 #endif
+    glossyConeSpread = max(
+        glossyConeSpread,
+        chooseBounceSpecular ? clamp(bounceRoughness * 0.35, 0.0, 0.35) : 0.25);
 
     opaqueContinuationCount +=
         1;

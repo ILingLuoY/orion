@@ -11,7 +11,7 @@
 //   1) 用户在 mod 设置里勾了「HDR」                    → g_hdrRequested
 //   2) 驱动的 surface format 列表里有 HDR10_ST2084      → g_hdrSurfaceSupported
 // 两者满足就把 swapchain 强制成 A2B10G10R10 + HDR10_ST2084，并在显示管线里
-// 输出 PQ（rr_hdr_encode.comp）+ BT.2020 静态元数据。
+// 输出 PQ（rr_display_post.comp）+ BT.2020 静态元数据。
 //
 // 但「驱动列出了 ST2084」≠「Windows 现在会用 HDR 合成这层 swapchain」。
 // 实测（run/*.err）里 ST2084 一直是 SUPPORTED=1，若此时 Windows 的
@@ -406,14 +406,35 @@ void refreshWindowsDisplayHdrState(void* hwnd)
         return;
     }
 
-    fprintf(
-        stderr,
-        "[HDR-SYS] query=%s info=v%d device=%ls supported=%d enabled=%d"
+    // 2026-11-28 步骤0（HDR 可观测性）：状态行改双路输出 —— stderr 只进控制台
+    // （IDE/gradle 局不落盘），RTLogFlushed 落 run\rt_debug.log（[CPP] 前缀），
+    // 跨局可查「到底卡在哪一态」。内容与改动前逐字段一致。
+    char deviceUtf8[CCHDEVICENAME * 4] = "(unknown)";
+
+    if(WideCharToMultiByte(
+           CP_UTF8,
+           0,
+           result.device,
+           -1,
+           deviceUtf8,
+           sizeof(deviceUtf8),
+           nullptr,
+           nullptr) <= 0)
+    {
+        std::snprintf(deviceUtf8, sizeof(deviceUtf8), "(unknown)");
+    }
+
+    char hdrSysLog[512] = {};
+
+    std::snprintf(
+        hdrSysLog,
+        sizeof(hdrSysLog),
+        "[HDR-SYS] query=%s info=v%d device=%s supported=%d enabled=%d"
         " userEnabled=%d mode=%d wideEnforced=%d forceDisabled=%d bpc=%u gate=%d"
-        " requested=%d surfaceHDR10=%d => hdrOutput=%d%s\n",
+        " requested=%d surfaceHDR10=%d => hdrOutput=%d%s",
         result.valid ? "ok" : "failed",
         result.infoVersion,
-        result.device,
+        deviceUtf8,
         result.supported ? 1 : 0,
         result.enabled ? 1 : 0,
         result.userEnabled ? 1 : 0,
@@ -436,7 +457,11 @@ void refreshWindowsDisplayHdrState(void* hwnd)
             ? " (blocked: Windows advanced color off)"
             : "");
 
+    fprintf(stderr, "%s\n", hdrSysLog);
+
     fflush(stderr);
+
+    RTLogFlushed(hdrSysLog);
 }
 
 #endif // _WIN32

@@ -195,8 +195,8 @@ vec4 sampleCirrusV5(
 
     // Self-extinction through thin ice crystals stays subtle so cirrus remains luminous
     float selfTrans = exp(-cirrusAmount * 0.45);
-    vec3 directLit = cirrusSunColor * highSunVis * sunIncidence * (0.28 + phase * 1.45) * selfTrans * mix(1.0, 0.35, rain);
-    vec3 ambientLit = mix(skyZenithColor, skyRayColor, 0.45) * (0.65 + 0.35 * selfTrans);
+    vec3 directLit = cirrusSunColor * highSunVis * sunIncidence * (0.14 + phase * 0.55) * selfTrans * mix(1.0, 0.35, rain);
+    vec3 ambientLit = mix(skyZenithColor, skyRayColor, 0.45) * (0.40 + 0.25 * selfTrans);
 
     vec3 radiance = (directLit + ambientLit) * brightness;
     // Premultiply alpha & preserve crisp atmospheric integration into distant sky

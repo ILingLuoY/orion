@@ -1,5 +1,6 @@
 package com.example.client.mixin;
 
+import com.example.client.EntityRtCapture;
 import com.example.client.compat.FarFieldGate;
 import com.example.client.compat.dh.DhBridge;
 import com.example.client.lod.OrionLodManager;
@@ -52,6 +53,12 @@ public class MinecraftLevelLifecycleMixin {
         }
 
         NativeVulkan.clearWorldGeometry();
+        EntityRtCapture.invalidateTextureCache();
+        // 原生侧的贴图绑定表是在之后的帧首异步清空的（Frame.cpp 的
+        // g_worldResetPendingDescriptorSync），且清完会把 dirty 置 false。这里挂一个
+        // 足够长的重发布窗口，保证至少有一次 publish 落在清空之后，否则 Java 侧会以为
+        // 贴图仍然有效 ⇒ 玩家/手持物/粒子贴图整片错乱且不自愈。
+        EntityRtCapture.armTextureRepublish(40);
         SectionUploadDedup.invalidateAll();
 
         DhBridge.reset();

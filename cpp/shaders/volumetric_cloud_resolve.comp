@@ -1,6 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
+// GTA VI CS_ReconstructRaymarch equivalent:
+// - Real frame dt wind-compensated reprojection matched 1:1 with cloud_gta6_core.glsl
+// - YCoCg neighborhood variance clipping (eliminates sunset chroma shifts & edge halos)
+// - Depth-aware bilateral spatial fallback for untraced checkerboard / 2x2 pixels
+// - ZERO local arrays (`funcArr=0`)
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform CameraProperties
@@ -13,23 +19,36 @@ layout(set = 0, binding = 2) uniform sampler2D cloudHistory;
 layout(set = 0, binding = 3) uniform sampler2D cloudCurrentDepth;
 layout(set = 0, binding = 4) uniform sampler2D cloudHistoryDepth;
 layout(rgba16f, set = 0, binding = 5) uniform writeonly image2D cloudResolved;
+layout(rg32f, set = 0, binding = 6) uniform writeonly image2D cloudResolvedDepth;
 
-// 2026-11-21 统一风场：cam 已在上方 CameraProperties 块声明完毕。
 #include "wind_common.glsl"
+#include "cloud_gta6_core.glsl"
 
 const float CLOUD_DEPTH_EMPTY = 1000000.0;
 
-#ifndef CLOUD_VELOCITY_DAMP
-#define CLOUD_VELOCITY_DAMP 0.02
-#endif
+ivec2 bayer2x2Offset(uint m)
+{
+    uint idx = m & 3u;
+    return ivec2(int(((idx >> 1u) ^ (idx & 1u)) & 1u), int((idx >> 1u) & 1u));
+}
 
-#ifndef CLOUD_EDGE_NOISE_GATE
-#define CLOUD_EDGE_NOISE_GATE 1
-#endif
+vec3 rgbToYCoCg(vec3 c)
+{
+    float co = c.r - c.b;
+    float t = c.b + co * 0.5;
+    float cg = c.g - t;
+    float y = t + cg * 0.5;
+    return vec3(y, co, cg);
+}
 
-const ivec2 BAYER_2X2[4] = ivec2[4](
-    ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1)
-);
+vec3 yCoCgToRgb(vec3 ycc)
+{
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
 
 bool reprojectCloudHistory(vec3 worldPosition, out vec2 historyUV)
 {
@@ -45,7 +64,7 @@ bool reprojectCloudHistory(vec3 worldPosition, out vec2 historyUV)
     vec2 prevNdc = prevClip.xy / prevClip.w;
     historyUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
     return all(greaterThan(historyUV, vec2(0.001))) &&
-        all(lessThan(historyUV, vec2(0.999)));
+           all(lessThan(historyUV, vec2(0.999)));
 }
 
 vec3 worldDirectionForPixel(ivec2 pixel, ivec2 size)
@@ -78,25 +97,118 @@ ivec2 snapTracedMode1(ivec2 p, ivec2 size, uint frameCount)
     return p;
 }
 
-vec4 clampToVarianceBox(
+void accumCloudStat(
+    ivec2 sp,
+    inout vec3 minYcc, inout vec3 maxYcc, inout vec3 m1Ycc, inout vec3 m2Ycc,
+    inout float minA, inout float maxA, inout float sumA, inout float sumSqA,
+    inout float statsCount, inout float minNeighborDist,
+    inout vec4 spatialAccum, inout float spatialW, float centerRefDist, float baseWeight)
+{
+    vec4 sc = texelFetch(cloudCurrent, sp, 0);
+    float sd = texelFetch(cloudCurrentDepth, sp, 0).g;
+    if(sd > 0.0 && sd < CLOUD_DEPTH_EMPTY)
+    {
+        minNeighborDist = min(minNeighborDist, sd);
+    }
+
+    vec3 ycc = rgbToYCoCg(max(sc.rgb, vec3(0.0)));
+    minYcc = min(minYcc, ycc);
+    maxYcc = max(maxYcc, ycc);
+    m1Ycc += ycc;
+    m2Ycc += ycc * ycc;
+    minA = min(minA, sc.a);
+    maxA = max(maxA, sc.a);
+    sumA += sc.a;
+    sumSqA += sc.a * sc.a;
+    statsCount += 1.0;
+
+    if(baseWeight > 0.0)
+    {
+        bool centerHit = centerRefDist < CLOUD_DEPTH_EMPTY;
+        bool sampleHit = sd < CLOUD_DEPTH_EMPTY;
+        float dw = 1.0;
+        if(centerHit && sampleHit)
+        {
+            dw = exp(-abs(sd - centerRefDist) / max(centerRefDist * 0.15, 120.0));
+        }
+        else if(centerHit != sampleHit)
+        {
+            dw = 0.08;
+        }
+        float w = baseWeight * dw;
+        spatialAccum += sc * w;
+        spatialW += w;
+    }
+}
+
+vec4 clampToYCoCgVarianceBox(
     vec4 history,
-    vec3 minColor, vec3 maxColor, vec3 m1Color, vec3 m2Color,
+    vec3 minYcc, vec3 maxYcc, vec3 m1Ycc, vec3 m2Ycc,
     float minA, float maxA, float sumA, float sumSqA,
     float sampleCount, float gamma, out float sigmaAlpha)
 {
     float invCount = 1.0 / max(sampleCount, 1.0);
-    vec3 meanColor = m1Color * invCount;
-    vec3 sigmaColor = sqrt(max(m2Color * invCount - meanColor * meanColor, vec3(0.0)));
+    vec3 meanYcc = m1Ycc * invCount;
+    vec3 sigmaYcc = sqrt(max(m2Ycc * invCount - meanYcc * meanYcc, vec3(0.0)));
     float meanA = sumA * invCount;
     sigmaAlpha = sqrt(max(sumSqA * invCount - meanA * meanA, 0.0));
 
-    vec3 minBound = max(minColor, meanColor - sigmaColor * gamma);
-    vec3 maxBound = min(maxColor, meanColor + sigmaColor * gamma);
+    vec3 minBound = max(minYcc, meanYcc - sigmaYcc * gamma);
+    vec3 maxBound = min(maxYcc, meanYcc + sigmaYcc * gamma);
+    vec3 histYcc = clamp(rgbToYCoCg(max(history.rgb, vec3(0.0))), minBound, maxBound);
+
     float minABound = max(minA, meanA - sigmaAlpha * gamma);
     float maxABound = min(maxA, meanA + sigmaAlpha * gamma);
-    history.rgb = clamp(history.rgb, minBound, maxBound);
-    history.a = clamp(history.a, minABound, maxABound);
-    return history;
+    return vec4(yCoCgToRgb(histYcc), clamp(history.a, minABound, maxABound));
+}
+
+vec4 sampleHistoryCatmullRom(vec2 uv, ivec2 size)
+{
+    vec2 texSize = vec2(size);
+    vec2 invTexSize = 1.0 / texSize;
+    vec2 samplePos = uv * texSize;
+    vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - texPos1;
+
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1.0e-4));
+
+    vec2 tc0  = (texPos1 - 1.0) * invTexSize;
+    vec2 tc3  = (texPos1 + 2.0) * invTexSize;
+    vec2 tc12 = (texPos1 + offset12) * invTexSize;
+
+    vec4 s01 = textureLod(cloudHistory, vec2(tc12.x, tc0.y),  0.0);
+    vec4 s10 = textureLod(cloudHistory, vec2(tc0.x,  tc12.y), 0.0);
+    vec4 s11 = textureLod(cloudHistory, vec2(tc12.x, tc12.y), 0.0);
+    vec4 s12 = textureLod(cloudHistory, vec2(tc3.x,  tc12.y), 0.0);
+    vec4 s21 = textureLod(cloudHistory, vec2(tc12.x, tc3.y),  0.0);
+
+    float k01 = w12.x * w0.y;
+    float k10 = w0.x  * w12.y;
+    float k11 = w12.x * w12.y;
+    float k12 = w3.x  * w12.y;
+    float k21 = w12.x * w3.y;
+    float kSum = max(k01 + k10 + k11 + k12 + k21, 1.0e-5);
+    vec4 cubic = (s01 * k01 + s10 * k10 + s11 * k11 + s12 * k12 + s21 * k21) / kSum;
+
+    ivec2 iMax = size - ivec2(1);
+    ivec2 p00 = clamp(ivec2(floor(samplePos - 0.5)), ivec2(0), iMax);
+    ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), iMax);
+    ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), iMax);
+    ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), iMax);
+    vec4 t00 = texelFetch(cloudHistory, p00, 0);
+    vec4 t10 = texelFetch(cloudHistory, p10, 0);
+    vec4 t01 = texelFetch(cloudHistory, p01, 0);
+    vec4 t11 = texelFetch(cloudHistory, p11, 0);
+    vec4 nMin = min(min(t00, t10), min(t01, t11));
+    vec4 nMax = max(max(t00, t10), max(t01, t11));
+    vec4 res = clamp(cubic, nMin, nMax);
+    return vec4(max(res.rgb, vec3(0.0)), clamp(res.a, 0.0, 1.0));
 }
 
 void main()
@@ -109,7 +221,7 @@ void main()
     }
 
     int temporalMode = clamp(int(cam.cloudTemporalParams.x + 0.5), 0, 2);
-    ivec2 bayerOff = BAYER_2X2[cam.frameCount & 3u];
+    ivec2 bayerOff = bayer2x2Offset(cam.frameCount);
     ivec2 qMax = (size - ivec2(1)) >> 1;
 
     bool tracedThisFrame = true;
@@ -123,18 +235,13 @@ void main()
         tracedThisFrame = (pixel == ownTraced);
     }
 
-    vec4 currentDepthTexel = texelFetch(cloudCurrentDepth, pixel, 0);
-    float currentDistance = currentDepthTexel.r;
-    float reprojectDistance = currentDepthTexel.g;
-    if(reprojectDistance <= 0.0 || reprojectDistance >= CLOUD_DEPTH_EMPTY)
-    {
-        reprojectDistance = currentDistance;
-    }
+    float currentDistance = CLOUD_DEPTH_EMPTY;
+    float reprojectDistance = CLOUD_DEPTH_EMPTY;
 
-    vec3 minColor = vec3(1.0e20);
-    vec3 maxColor = vec3(-1.0e20);
-    vec3 m1Color = vec3(0.0);
-    vec3 m2Color = vec3(0.0);
+    vec3 minYcc = vec3(1.0e20);
+    vec3 maxYcc = vec3(-1.0e20);
+    vec3 m1Ycc = vec3(0.0);
+    vec3 m2Ycc = vec3(0.0);
     float minA = 1.0e20;
     float maxA = -1.0e20;
     float sumA = 0.0;
@@ -143,10 +250,18 @@ void main()
     float minNeighborDist = CLOUD_DEPTH_EMPTY;
 
     vec4 currentCloud = vec4(0.0, 0.0, 0.0, 1.0);
-    vec4 spatialFallback = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 spatialAccum = vec4(0.0);
+    float spatialW = 0.0;
 
     if(tracedThisFrame)
     {
+        vec4 currentDepthTexel = texelFetch(cloudCurrentDepth, pixel, 0);
+        currentDistance = currentDepthTexel.r;
+        reprojectDistance = currentDepthTexel.g;
+        if(reprojectDistance <= 0.0 || reprojectDistance >= CLOUD_DEPTH_EMPTY)
+        {
+            reprojectDistance = currentDistance;
+        }
         currentCloud = texelFetch(cloudCurrent, pixel, 0);
         if(temporalMode == 0)
         {
@@ -154,132 +269,107 @@ void main()
             for(int ox = -1; ox <= 1; ++ox)
             {
                 ivec2 sp = clamp(pixel + ivec2(ox, oy), ivec2(0), size - 1);
-                vec4 sc = texelFetch(cloudCurrent, sp, 0);
-                float sd = texelFetch(cloudCurrentDepth, sp, 0).g;
-                if((ox != 0 || oy != 0) && sd > 0.0 && sd < CLOUD_DEPTH_EMPTY)
-                {
-                    minNeighborDist = min(minNeighborDist, sd);
-                }
-                minColor = min(minColor, sc.rgb);
-                maxColor = max(maxColor, sc.rgb);
-                m1Color += sc.rgb;
-                m2Color += sc.rgb * sc.rgb;
-                minA = min(minA, sc.a);
-                maxA = max(maxA, sc.a);
-                sumA += sc.a;
-                sumSqA += sc.a * sc.a;
-                statsCount += 1.0;
+                accumCloudStat(sp, minYcc, maxYcc, m1Ycc, m2Ycc, minA, maxA, sumA, sumSqA,
+                    statsCount, minNeighborDist, spatialAccum, spatialW, reprojectDistance, 0.0);
+            }
+        }
+        else if(temporalMode == 1)
+        {
+            accumCloudStat(pixel, minYcc, maxYcc, m1Ycc, m2Ycc, minA, maxA, sumA, sumSqA,
+                statsCount, minNeighborDist, spatialAccum, spatialW, reprojectDistance, 0.0);
+            for(int k = 0; k < 4; ++k)
+            {
+                ivec2 off = ivec2((k & 1) * 2 - 1, ((k >> 1) & 1) * 2 - 1);
+                ivec2 sp = snapTracedMode1(pixel + off, size, cam.frameCount);
+                accumCloudStat(sp, minYcc, maxYcc, m1Ycc, m2Ycc, minA, maxA, sumA, sumSqA,
+                    statsCount, minNeighborDist, spatialAccum, spatialW, reprojectDistance, 0.0);
             }
         }
         else
         {
-            // Mode 1: center + 4 diagonal traced texels; Mode 2: center + 4 cardinal quad-stepped traced texels.
-            const ivec2 diagOffsets[4] = ivec2[4](
-                ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
-            );
-            const ivec2 cardOffsets[4] = ivec2[4](
-                ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1)
-            );
-            minColor = currentCloud.rgb;
-            maxColor = currentCloud.rgb;
-            m1Color = currentCloud.rgb;
-            m2Color = currentCloud.rgb * currentCloud.rgb;
-            minA = currentCloud.a;
-            maxA = currentCloud.a;
-            sumA = currentCloud.a;
-            sumSqA = currentCloud.a * currentCloud.a;
-            statsCount = 1.0;
-
             ivec2 qBase = pixel >> 1;
-            for(int k = 0; k < 4; ++k)
+            for(int oy = -1; oy <= 1; ++oy)
+            for(int ox = -1; ox <= 1; ++ox)
             {
-                ivec2 sp = (temporalMode == 1)
-                    ? snapTracedMode1(pixel + diagOffsets[k], size, cam.frameCount)
-                    : min(clamp(qBase + cardOffsets[k], ivec2(0), qMax) * 2 + bayerOff, size - ivec2(1));
-                vec4 sc = texelFetch(cloudCurrent, sp, 0);
-                float sd = texelFetch(cloudCurrentDepth, sp, 0).g;
-                if(sd > 0.0 && sd < CLOUD_DEPTH_EMPTY)
-                {
-                    minNeighborDist = min(minNeighborDist, sd);
-                }
-                minColor = min(minColor, sc.rgb);
-                maxColor = max(maxColor, sc.rgb);
-                m1Color += sc.rgb;
-                m2Color += sc.rgb * sc.rgb;
-                minA = min(minA, sc.a);
-                maxA = max(maxA, sc.a);
-                sumA += sc.a;
-                sumSqA += sc.a * sc.a;
-                statsCount += 1.0;
+                ivec2 qN = clamp(qBase + ivec2(ox, oy), ivec2(0), qMax);
+                ivec2 sp = min(qN * 2 + bayerOff, size - ivec2(1));
+                accumCloudStat(sp, minYcc, maxYcc, m1Ycc, m2Ycc, minA, maxA, sumA, sumSqA,
+                    statsCount, minNeighborDist, spatialAccum, spatialW, reprojectDistance, 0.0);
             }
         }
     }
     else
     {
-        // Untraced pixel: sample strictly from 4 surrounding guaranteed-traced texels.
-        spatialFallback = vec4(0.0);
         if(temporalMode == 1)
         {
-            const ivec2 cardOffsets[4] = ivec2[4](
-                ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1)
-            );
+            float reprojDepthAccum = 0.0;
+            float reprojW = 0.0;
             for(int k = 0; k < 4; ++k)
             {
-                ivec2 sp = snapTracedMode1(pixel + cardOffsets[k], size, cam.frameCount);
+                ivec2 off = ivec2(k == 0 ? -1 : (k == 1 ? 1 : 0), k == 2 ? -1 : (k == 3 ? 1 : 0));
+                ivec2 sp = snapTracedMode1(pixel + off, size, cam.frameCount);
                 vec4 sc = texelFetch(cloudCurrent, sp, 0);
-                float sd = texelFetch(cloudCurrentDepth, sp, 0).g;
-                if(sd > 0.0 && sd < CLOUD_DEPTH_EMPTY)
+                vec2 sd = texelFetch(cloudCurrentDepth, sp, 0).xy;
+                float sdReproj = (sd.y > 0.0 && sd.y < CLOUD_DEPTH_EMPTY) ? sd.y : sd.x;
+                float opacity = 1.0 - sc.a;
+                spatialAccum += sc;
+                spatialW += 1.0;
+                if(sd.x > 0.0 && sd.x < CLOUD_DEPTH_EMPTY)
                 {
-                    minNeighborDist = min(minNeighborDist, sd);
+                    currentDistance = min(currentDistance, sd.x);
+                    minNeighborDist = min(minNeighborDist, sd.x);
+                    reprojDepthAccum += sdReproj * (opacity + 0.05);
+                    reprojW += (opacity + 0.05);
                 }
-                spatialFallback += sc * 0.25;
-                minColor = min(minColor, sc.rgb);
-                maxColor = max(maxColor, sc.rgb);
-                m1Color += sc.rgb;
-                m2Color += sc.rgb * sc.rgb;
+                vec3 ycc = rgbToYCoCg(max(sc.rgb, vec3(0.0)));
+                minYcc = min(minYcc, ycc);
+                maxYcc = max(maxYcc, ycc);
+                m1Ycc += ycc;
+                m2Ycc += ycc * ycc;
                 minA = min(minA, sc.a);
                 maxA = max(maxA, sc.a);
                 sumA += sc.a;
                 sumSqA += sc.a * sc.a;
                 statsCount += 1.0;
             }
+            currentCloud = spatialAccum * (1.0 / max(spatialW, 1.0));
+            reprojectDistance = (reprojW > 1.0e-4) ? (reprojDepthAccum / reprojW) : CLOUD_DEPTH_EMPTY;
         }
         else
         {
-            vec2 rel = vec2(pixel - bayerOff) * 0.5;
-            ivec2 q0 = ivec2(floor(rel));
-            vec2 fw = clamp(rel - vec2(q0), 0.0, 1.0);
-            for(int dy = 0; dy <= 1; ++dy)
-            for(int dx = 0; dx <= 1; ++dx)
+            ivec2 qBase = pixel >> 1;
+            float reprojDepthAccum = 0.0;
+            float reprojW = 0.0;
+            for(int oy = -1; oy <= 1; ++oy)
+            for(int ox = -1; ox <= 1; ++ox)
             {
-                float w = (dx == 0 ? 1.0 - fw.x : fw.x) * (dy == 0 ? 1.0 - fw.y : fw.y);
-                ivec2 qN = clamp(q0 + ivec2(dx, dy), ivec2(0), qMax);
+                ivec2 qN = clamp(qBase + ivec2(ox, oy), ivec2(0), qMax);
                 ivec2 sp = min(qN * 2 + bayerOff, size - ivec2(1));
+                vec2 d = abs(vec2(pixel - sp)) * 0.5;
+                float w = (d.x < 1.0 && d.y < 1.0) ? max((1.0 - d.x) * (1.0 - d.y), 0.01) : 0.0;
                 vec4 sc = texelFetch(cloudCurrent, sp, 0);
-                float sd = texelFetch(cloudCurrentDepth, sp, 0).g;
-                if(sd > 0.0 && sd < CLOUD_DEPTH_EMPTY)
+                vec2 sd = texelFetch(cloudCurrentDepth, sp, 0).xy;
+                float sdReproj = (sd.y > 0.0 && sd.y < CLOUD_DEPTH_EMPTY) ? sd.y : sd.x;
+                if(w > 0.0 && sd.x > 0.0 && sd.x < CLOUD_DEPTH_EMPTY)
                 {
-                    minNeighborDist = min(minNeighborDist, sd);
+                    currentDistance = min(currentDistance, sd.x);
+                    reprojDepthAccum += sdReproj * w * (1.0 - sc.a + 0.05);
+                    reprojW += w * (1.0 - sc.a + 0.05);
                 }
-                spatialFallback += sc * w;
-                minColor = min(minColor, sc.rgb);
-                maxColor = max(maxColor, sc.rgb);
-                m1Color += sc.rgb;
-                m2Color += sc.rgb * sc.rgb;
-                minA = min(minA, sc.a);
-                maxA = max(maxA, sc.a);
-                sumA += sc.a;
-                sumSqA += sc.a * sc.a;
-                statsCount += 1.0;
+                spatialAccum += sc * w;
+                spatialW += w;
+                accumCloudStat(sp, minYcc, maxYcc, m1Ycc, m2Ycc, minA, maxA, sumA, sumSqA,
+                    statsCount, minNeighborDist, spatialAccum, spatialW, CLOUD_DEPTH_EMPTY, 0.0);
             }
+            currentCloud = (spatialW > 1.0e-5) ? (spatialAccum / spatialW) : vec4(0.0, 0.0, 0.0, 1.0);
+            reprojectDistance = (reprojW > 1.0e-4) ? (reprojDepthAccum / reprojW) : CLOUD_DEPTH_EMPTY;
         }
-        currentCloud = spatialFallback;
     }
 
-    // Fast skip for clear sky & opaque terrain below the cloud deck.
     if(currentDistance >= CLOUD_DEPTH_EMPTY && minNeighborDist >= CLOUD_DEPTH_EMPTY)
     {
         imageStore(cloudResolved, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(cloudResolvedDepth, pixel, vec4(CLOUD_DEPTH_EMPTY, CLOUD_DEPTH_EMPTY, 0.0, 0.0));
         return;
     }
 
@@ -292,73 +382,88 @@ void main()
 
     vec3 cameraPosition = cam.viewInverse[3].xyz;
     vec3 hitPoint = cameraPosition + worldDirectionForPixel(pixel, size) * reprojectDistance;
-    // Compensate for wind drift matched to cloud_v5_core (14.0 * 0.35 = 4.9 m/s) so clouds stay crisp.
-    // 2026-11-21 统一风场：方向必须与 cloud_v5_core 的 windUV（cfg.windDir →
-    // windDirXZ()）逐位同源，否则云会拖影。
-    float cloudTimeDelta = (abs(cam.weatherParams.z - 1.0) < 0.25) ? 0.0167 : 0.0;
-    vec2 windShiftDir = windDirXZ();
-    vec3 windShiftXZ = vec3(windShiftDir.x, 0.0, windShiftDir.y) * (4.9 * cloudTimeDelta);
-    vec3 historyPoint = hitPoint - windShiftXZ;
+
+    // Exact real-dt wind compensation matched 1:1 to cloud_gta6_core.glsl
+    bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
+    float rawDt = (cam.cloudTemporalParams.y > 1.0e-6) ? clamp(cam.cloudTemporalParams.y, 0.0, 0.10) : 0.0167;
+    float cloudDt = overworldDimension ? rawDt : 0.0;
+    vec2 windShift2 = gta6WindOffsetXZ(cloudDt);
+    vec3 historyPoint = hitPoint - vec3(windShift2.x, 0.0, windShift2.y);
+
     vec2 historyUV;
     if(reprojectCloudHistory(historyPoint, historyUV))
     {
-        ivec2 historyPixel = clamp(ivec2(historyUV * vec2(size)), ivec2(0), size - 1);
-        vec4 historyDepthTexel = texelFetch(cloudHistoryDepth, historyPixel, 0);
-        float previousDistance = historyDepthTexel.r;
-        float previousReproject = historyDepthTexel.g;
-        if(previousReproject <= 0.0 || previousReproject >= CLOUD_DEPTH_EMPTY)
-        {
-            previousReproject = previousDistance;
-        }
+        vec2 hCoord = historyUV * vec2(size) - 0.5;
+        ivec2 hBase = ivec2(floor(hCoord));
         float expectedDistance = length(historyPoint - cam.prevViewInverse[3].xyz);
+
+        float bestPrevDepth = CLOUD_DEPTH_EMPTY;
+        float bestDiff = 1.0e30;
+        for(int dy = 0; dy <= 1; ++dy)
+        for(int dx = 0; dx <= 1; ++dx)
+        {
+            ivec2 hp = clamp(hBase + ivec2(dx, dy), ivec2(0), size - 1);
+            vec4 hd = texelFetch(cloudHistoryDepth, hp, 0);
+            float pd = (hd.g > 0.0 && hd.g < CLOUD_DEPTH_EMPTY) ? hd.g : hd.r;
+            if(pd > 0.0 && pd < CLOUD_DEPTH_EMPTY)
+            {
+                float diff = abs(pd - expectedDistance);
+                if(diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestPrevDepth = pd;
+                }
+            }
+        }
+
         float depthTolerance = tracedThisFrame
             ? max(80.0, expectedDistance * 0.10)
             : max(120.0, expectedDistance * 0.14);
-        if((previousDistance < CLOUD_DEPTH_EMPTY &&
-            previousReproject > 0.0 && previousReproject < CLOUD_DEPTH_EMPTY &&
-            abs(previousReproject - expectedDistance) <= depthTolerance) || edgeBorrow)
+
+        if(bestPrevDepth < CLOUD_DEPTH_EMPTY && bestDiff <= depthTolerance)
         {
-            float speedT = clamp(cam.playerVelocityAndSpeed.w / 10.0, 0.0, 1.0);
-            float gamma = tracedThisFrame ? mix(1.65, 1.10, speedT) : mix(1.90, 1.25, speedT);
+            float cosRot = clamp(dot(normalize(cam.viewInverse[2].xyz), normalize(cam.prevViewInverse[2].xyz)), -1.0, 1.0);
+            float snapTurn = smoothstep(0.992, 0.96, cosRot);
+            float speedT = clamp(cam.playerVelocityAndSpeed.w / 14.0, 0.0, 1.0);
+            float motionT = max(speedT, snapTurn * 0.65);
+
+            float gamma = tracedThisFrame ? mix(1.85, 1.25, motionT) : mix(2.15, 1.45, motionT);
             float sigmaAlpha = 0.0;
-            vec4 historyCloud = clampToVarianceBox(
-                textureLod(cloudHistory, historyUV, 0.0),
-                minColor, maxColor, m1Color, m2Color,
+            vec4 rawHistory = sampleHistoryCatmullRom(historyUV, size);
+            vec4 historyCloud = clampToYCoCgVarianceBox(
+                rawHistory,
+                minYcc, maxYcc, m1Ycc, m2Ycc,
                 minA, maxA, sumA, sumSqA, statsCount, gamma, sigmaAlpha);
 
-            float temporalDampStrength = clamp(cam.cloudTemporalParams.z, 0.0, 1.0);
+            float speedDamped = exp(-0.020 * cam.playerVelocityAndSpeed.w);
+            float opacityDiff = abs(currentCloud.a - historyCloud.a);
+            float silhouetteReject = 1.0 - smoothstep(0.22, 0.58, opacityDiff);
+            float noiseGate = smoothstep(0.012, 0.065, sigmaAlpha);
+            silhouetteReject = mix(silhouetteReject, max(silhouetteReject, 0.72), noiseGate);
+
             if(tracedThisFrame)
             {
-                float historyWeight = mix(0.90, 0.64, clamp(cam.playerVelocityAndSpeed.w / 12.0, 0.0, 1.0));
+                float historyWeight = min(mix(0.88, 0.65, motionT), speedDamped);
                 if(edgeBorrow)
                 {
-                    historyWeight = min(historyWeight, 0.72);
+                    historyWeight = min(historyWeight, mix(0.78, 0.55, motionT));
                 }
-                if(temporalDampStrength > 0.001)
-                {
-                    float speedDamped = exp(-CLOUD_VELOCITY_DAMP * cam.playerVelocityAndSpeed.w);
-                    historyWeight = mix(historyWeight, min(historyWeight, speedDamped), temporalDampStrength);
-                }
-                float opacityDifference = abs(currentCloud.a - historyCloud.a);
-                float silhouetteReject = 1.0 - smoothstep(0.08, 0.36, opacityDifference);
-#if CLOUD_EDGE_NOISE_GATE
-                float noiseGate = smoothstep(0.015, 0.08, sigmaAlpha);
-                silhouetteReject = mix(silhouetteReject, max(silhouetteReject, 0.55), noiseGate);
-#endif
                 historyWeight *= silhouetteReject;
                 currentCloud = mix(currentCloud, historyCloud, historyWeight);
             }
             else
             {
-                float untracedWeight = edgeBorrow ? 0.72 : 0.94;
-                if(temporalDampStrength > 0.001)
+                float untracedWeight = min(mix(0.92, 0.72, motionT), speedDamped);
+                if(edgeBorrow)
                 {
-                    float speedDamped = exp(-0.015 * cam.playerVelocityAndSpeed.w);
-                    untracedWeight = mix(untracedWeight, min(untracedWeight, speedDamped), temporalDampStrength);
+                    untracedWeight = min(untracedWeight, mix(0.80, 0.58, motionT));
                 }
-                currentCloud = mix(spatialFallback, historyCloud, untracedWeight);
+                untracedWeight *= mix(silhouetteReject, 1.0, 0.50);
+                currentCloud = mix(currentCloud, historyCloud, untracedWeight);
             }
         }
     }
+
     imageStore(cloudResolved, pixel, currentCloud);
+    imageStore(cloudResolvedDepth, pixel, vec4(currentDistance, reprojectDistance, 0.0, 0.0));
 }

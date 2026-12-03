@@ -98,7 +98,7 @@ public final class OrionLodColorPalette {
                 || state.is(Blocks.TALL_GRASS) || state.is(Blocks.FERN)) {
             outMatId[0] = state.is(Blocks.GRASS_BLOCK) ? MAT_OPAQUE : MAT_FOLIAGE;
             int gc = biome != null ? biome.getGrassColor(wx, wz) : 0x79C05A;
-            return scaleRgb(gc, 0.92f);
+            return scaleRgb(gc, 0.82f);
         }
 
         if (state.is(BlockTags.LEAVES) || state.is(Blocks.VINE)) {
@@ -261,7 +261,7 @@ public final class OrionLodColorPalette {
                 sky = 232;
                 subR = 114; subG = 116; subB = 112;
             } else {
-                col = scaleRgb(col, 0.96f);
+                col = scaleRgb(col, 0.82f);
                 subR = 124; subG = 122; subB = 118;
             }
         }

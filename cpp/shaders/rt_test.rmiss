@@ -28,6 +28,7 @@ layout(binding = 39, set = 0) uniform sampler3D cloudCurlNoise;
 // sky_atmosphere.comp in an equirectangular projection before the RT pass.
 layout(binding = 42, set = 0) uniform sampler2D skyScatteringTex;
 layout(binding = 43, set = 0) uniform sampler2D skyTransmittanceTex;
+#include "sky_hillaire_lut.glsl"
 
 // Authored 2:1 equirectangular night sky (rt_star_map.png), replacing the
 // procedural star field once the sun is down.  Miss-only, like the two sky
@@ -989,9 +990,12 @@ vec3 evaluateMoonSurface(vec3 rayDir, vec3 moonDir, float limbCosine)
 //   水面/玻璃的反射天空里不会有晕 —— 晕本来就是稀有现象，可接受。
 // =============================================================================
 #ifndef ICE_HALO_STRENGTH
-// 2026-11-17 自查：0.85 -> 0.65。真实日晕的环亮度约为天空的 2~3 倍，
-// 不是一圈发光的环；配合环内压暗与部分弧淡出后，这个量级才像自然现象。
-#define ICE_HALO_STRENGTH 0.65
+// 2026-11-30 用户："照着太阳的一圈巨型轮廓还留着，看着很糊" ⇒ 默认**关闭**。
+// 那个环就是这里的 22° 冰晕：环峰值 + 环内压暗（ICE_HALO_INSIDE_DIM）会
+// 在太阳周围形成"一圈大边界 + 里面一片发糊"，在调小日冕之后特别显眼。
+// 代码全部保留，只是强度默认 0（编译期常量 ⇒ 整段被消除，零成本）。
+// 想恢复：-DICE_HALO_STRENGTH=0.65（或改回这个数），幻日不受影响。
+#define ICE_HALO_STRENGTH 0.0
 #endif
 #ifndef ICE_HALO_INSIDE_DIM
 // 环内压暗幅度。日晕同样满足"环内比环外暗"，但白天天空本身很亮，
@@ -1053,6 +1057,68 @@ float haloPatchiness(vec3 rayDir, float drift)
         sin(rayDir.y * 4.3 - rayDir.x * 2.9 + 2.1 + drift * 0.7) * 0.35 +
         sin(rayDir.z * 6.7 + rayDir.y * 3.1 + 0.7 + drift * 1.3) * 0.25;
     return 0.25 + 0.75 * smoothstep(-0.70, 0.30, noise);
+}
+
+// =============================================================================
+// 2026-11-30：彩虹从天空 LUT 搬到**逐像素**（用户："很糊，一圈巨型的轮廓还在"）。
+//
+// 根因是可算的：主虹是 42° 半径、**σ=0.57°（0.010 rad）**的窄带，而
+// skyScatteringTex 是 256×128 的地平线密集 equirect —— 天顶附近 1 texel ≈ 2.3°，
+// 水平 1.4°。实测（_run_tmp\_bow_lut_test.py）上半球 16384 个 texel 里只有
+// 110 个（0.67%）落在环峰上，双线性插值出来的就是"一串点亮/没点亮的 texel
+// 连成的环" ⇒ 远看是一圈又糊又带棱的巨型轮廓，近看没有色散。
+// 窄带（<1 texel）本来就不该进 LUT —— 同一文件里 22° 冰晕的注释早就写明
+// "只在 miss 里画：天空 LUT 分辨率不够"，彩虹漏了这一条。
+//
+// 数学与 sky_atmosphere.comp 里那段**逐位同源**（主虹 42°、霓 51°、
+// Alexander 暗带、低太阳可见度、随雨量线性淡入），只是改在视线方向逐像素求值，
+// 于是任意分辨率下都是清晰的 0.57° 彩带。
+// 回退：-DSKY_RAINBOW_IN_MISS=0（此时改回烘 LUT，见 sky_atmosphere.comp 的
+// SKY_RAINBOW_IN_LUT）。
+// =============================================================================
+#ifndef SKY_RAINBOW_IN_MISS
+#define SKY_RAINBOW_IN_MISS 1
+#endif
+#ifndef SKY_RAINBOW_STRENGTH
+#define SKY_RAINBOW_STRENGTH 0.15
+#endif
+
+vec3 skyRainbowRadiance(vec3 rayDir, vec3 sunDirArg, float sunElevationArg)
+{
+#if SKY_RAINBOW_IN_MISS
+    // 雨的压暗倍率车道与 LUT 那边一致（skyModelParams.w，<=0 视为 1）。
+    const float rainDim = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
+    const float rainSky = clamp(cam.weatherParams.x * rainDim, 0.0, 1.0);
+    if(rainSky <= 1.0e-3 || rayDir.y <= 0.0 || sunDirArg.y <= 0.0 ||
+       sunElevationArg <= 0.0)
+    {
+        return vec3(0.0);
+    }
+
+    const float antiSunAngle =
+        acos(clamp(dot(rayDir, -sunDirArg), -1.0, 1.0));
+
+    const vec3 primaryCenter = vec3(0.740, 0.723, 0.707);   // 42.4 / 41.4 / 40.5°
+    const vec3 secondaryCenter = vec3(0.888, 0.902, 0.916); // 50.9 / 51.7 / 52.5°
+
+    const vec3 primaryBand = exp(-pow(
+        (antiSunAngle - primaryCenter) / vec3(0.010), vec3(2.0)));
+    const vec3 secondaryBand = exp(-pow(
+        (antiSunAngle - secondaryCenter) / vec3(0.014), vec3(2.0)));
+
+    const float alexanderDip =
+        1.0 - 0.55 * exp(-pow((antiSunAngle - 0.815) / 0.022, 2.0));
+    const float lowSunVisibility =
+        smoothstep(0.75, 0.05, sunElevationArg);
+
+    const vec3 bow =
+        (primaryBand + secondaryBand * 0.28) * alexanderDip *
+        lowSunVisibility * rainSky;
+
+    return bow * SKY_RAINBOW_STRENGTH * lowSunVisibility * 0.35;
+#else
+    return vec3(0.0);
+#endif
 }
 
 // 环内压暗权重：从 2.6° 起逐步加深、到环的位置（21.5°）归零。
@@ -1143,100 +1209,21 @@ void main() {
     vec3 earthDir = endEarthDirection();
 #endif
 
-    // 2026-11-16：日月盘颜色**解耦**。diskColor / glowColor 从此只属于太阳；
-    // 月盘有自己的一份（月壤暖灰，冷色调只出现在月盘外的辉光里）。
-    // 旧实现靠 `sunElevation >= 0` 三元二选一，前提正是"日月互斥"。
-    vec3 diskColor = vec3(1.0, 0.98, 0.9);
-    vec3 glowColor = vec3(1.0, 0.82, 0.55);
-    vec3 moonDiskColor = vec3(0.97, 0.95, 0.92);
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+    float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
 
-    // 2026-11-13：低太阳的**色相偏移**（真实日落变红）。
-    // 源数据是 sky_sun_common.glsl 的物理基色（Kasten 气团 × 逐通道光学厚度），
-    // 归一到最大通道 ⇒ 只取色相、不改亮度（亮度仍由 diskScale 决定）。
-    if(sunElevation >= 0.0)
-    {
-        vec3 sunRefractionTint =
-            skySunPhysicalBaseColor(max(sunElevation, 0.0));
-        sunRefractionTint /= max(
-            max(sunRefractionTint.r, sunRefractionTint.g),
-            max(sunRefractionTint.b, 1.0e-4));
+    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceTex, rCamKm, sunDir.y);
+    vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceTex, rCamKm, moonDir.y);
 
-        diskColor *= sunRefractionTint;
-        glowColor *= sunRefractionTint;
-    }
-    // 太阳视觉滑杆：以默认值 (1.20, 0.18, 0.53°) 归一，默认时与旧固定值完全一致。
-    // 夜晚改为月亮基准亮度：太阳盘 20.0 会直接过曝成白球，月亮用接近真实
-    // 反照率的 0.85（≈ 太阳表面的 4%），使月面细节能留在显示范围内。
-    // 2026-11-16：日月各一份亮度基准（原来靠三元二选一）。
-    float diskScale = cam.skyParams0.x * (20.0 / 1.20);
-    float moonDiskScale = cam.skyParams0.x * (MOON_DISK_LUMINANCE / 1.20);
-    // 2026-11-13：低太阳**增强光晕**。"日落时太阳看起来更大"的真正来源是眩光
-    // 变大，而不是角直径变化（真实变化 < 3%）。地平线附近最多 ×3.2，
-    // 正午恒 1.0 ⇒ 默认观感不变。回退：SUN_LOW_GLOW_BOOST = 0.0。
-#ifndef SUN_LOW_GLOW_BOOST
-#define SUN_LOW_GLOW_BOOST 2.2
-#endif
-    float sunLowGlowBoost = (sunElevation >= 0.0)
-        ? (1.0 + SUN_LOW_GLOW_BOOST *
-            (1.0 - smoothstep(0.0, 0.35, sunElevation)))
-        : 1.0;
+    vec3 diskColor = vec3(1.0, 0.98, 0.94) * sunT;
+    vec3 moonDiskColor = vec3(0.97, 0.95, 0.92) * moonT;
+    float diskScale = max(cam.skyParams0.x, 0.0) * atmo.sunIrradianceTOA * 8.5;
+    float moonDiskScale = max(cam.skyParams0.x, 0.0) * 0.28;
 
-    float glowScale = cam.skyParams0.y *
-        (sunElevation >= 0.0 ? 0.4 / 0.18 : 0.2 / 0.18) * sunLowGlowBoost;
-
-    vec3 zenithColor = vec3(0.12, 0.28, 0.58);
-    vec3 horizonColor = vec3(0.48, 0.62, 0.82);
-    float skyGradient = pow(clamp(1.0 - rayDir.y, 0.0, 1.0), 2.2);
-    vec3 skyColor = mix(zenithColor, horizonColor, skyGradient);
-
-    // 2026-10-22：LUT 里米氏日晕（单次散射前向瓣）的亮度占比，由
-    // sky_atmosphere.comp 写在 alpha。它不是解析项，bit 14/15 关不掉；
-    // 只有阴影水面反射（bit 15）读它，其余路径保持 0 ⇒ 乘 1.0 逐位不变。
-    float skyAureoleRatio = 0.0;
-    if(cam.skyParams1.y >= 0.5)
-    {
-        // 散射强度已由天空预计算 pass 应用，这里直接采用纹理值。
-        // Explicit LOD: implicit derivatives are undefined in a miss shader
-        // (same reason evaluateStarMap pins LOD 0), and on this driver the
-        // undefined LOD sampled garbage here -- magenta curtains across the
-        // night sky.  The sampler already pins maxLod = 0, but that only
-        // clamps the *result* of the derivative computation; the NaN
-        // derivative itself still reaches the sampler.
-        vec4 scattering = textureLod(skyScatteringTex,
-            skyLutDirectionToUv(rayDir), 0.0);
-        skyColor = scattering.rgb;
-        skyAureoleRatio = clamp(scattering.a, 0.0, 1.0);
-
-        // 太阳圆盘颜色取自大气透射（纹理内已按亮度归一化）。
-        // 滑杆 0.6 及以上 = 完整物理染色（默认不变）；低于 0.5 逐渐褪去染色。
-        //
-        // 2026-10-01 修（月亮被涂黑）：夜里 sunDir 已经翻到月亮方向，可透射率
-        // 纹理里存的是**真太阳**的 GetTransmittanceToSun —— 太阳一落到地平线下，
-        // 它末尾的 smoothstep(-sinθh·ω, +sinθh·ω, mu_s - cosθh) 就精确归零
-        // （bruneton/common.glsl:193），于是 textureTint = 0 ⇒ diskColor *= 0
-        // 把月盘整个涂黑。下方 legacy 分支本就带 sunElevation 门，这里与它对齐：
-        // 透射染色只在白天生效（glow 本来就是 day-only，一并进同一条件）。
-        if(sunElevation >= 0.0)
-        {
-            vec3 textureTint = textureLod(skyTransmittanceTex,
-                skyLutDirectionToUv(sunDir), 0.0).rgb;
-            vec3 transmittanceTint = mix(vec3(1.0),
-                textureTint, clamp(cam.skyParams1.x * 2.0, 0.0, 1.0));
-            diskColor *= transmittanceTint;
-            glowColor = mix(glowColor, glowColor * transmittanceTint, 0.75);
-        }
-    }
-    else
-    {
-        // 兜底：分析式透射染色
-        float tintStrength = cam.skyParams1.x;
-        if(tintStrength > 0.001 && sunElevation >= 0.0)
-        {
-            vec3 tint = analyticSunTint(max(sunDir.y, 0.0));
-            diskColor *= mix(vec3(1.0), tint, tintStrength);
-            glowColor = mix(glowColor, glowColor * tint, tintStrength * 0.75);
-        }
-    }
+    vec4 scattering = textureLod(skyScatteringTex,
+        skyLutDirectionToUv(rayDir), 0.0);
+    vec3 skyColor = max(scattering.rgb, vec3(0.0));
+    float skyAureoleRatio = clamp(scattering.a, 0.0, 1.0);
 
     // 2026-10-05 末地：黑寂太空 + 星空背景。末地没有大气，所以这里直接覆盖掉
     // 大气散射 / legacy 蓝渐变，不叠任何雾/云/体积光。
@@ -1254,7 +1241,7 @@ void main() {
     // 2026-10-06 极光（雪地 / 云杉群系）：纯天空层叠加。夜间 / 雨雪 / 维度的门控
     // 与帘幕画法都在 aurora_common.glsl 里，这里只加一项辐射。非寒冷群系强度为 0
     // ⇒ 加 vec3(0) 在主世界之外逐位不变。
-    skyColor += evaluateAurora(rayDir, sunElevation);
+    skyColor += 0.35 * evaluateAurora(rayDir, sunElevation);
 
     // 夜间星空：太阳沉入地平线后渐显，随恒星时旋转
     float nightFactor = smoothstep(0.08, -0.15, sunElevation);
@@ -1281,7 +1268,7 @@ void main() {
         }
         // 末地的银河子图里本来就含星点，程序化星场只作为很淡的叠加
         // （END_STAR_STRENGTH；非末地乘 1.0，逐位不变）。
-        skyColor += stars * nightFactor * horizonFade * cam.skyParams0.w *
+        skyColor += stars * nightFactor * horizonFade * cam.skyParams0.w * 0.35 *
             rainCelestial * (isEnd ? END_STAR_STRENGTH : 1.0);
     }
 
@@ -1483,30 +1470,11 @@ void main() {
         moonDisk = vec3(0.0);
     }
 #endif
-    // The glow lobe is the sun's aureole and carries no day/night switch of its
-    // own.  After the sunset flip above, sunDir points at the moon, so this term
-    // used to paint a ~+-8 degree cool-blue halo around a disk only ~1 degree
-    // wide -- drowning the procedural lunar surface it is meant to sit beside.
-    // The moon is a solid body here, not a light source, so the lobe stays
-    // day-only.  The daytime aureole is bit-for-bit unchanged.
-    vec3 sunGlow = sunElevation >= 0.0
-        ? glowColor * pow(sunDot, 64.0) * glowScale
-        : vec3(0.0);
-    sunGlow *= rainCelestial;
-    // 日冕瓣也得一起被地球挡住：日盘半径只有 0.265°，而 pow64 的瓣宽到 ±8°，
-    // 不压下去的话全食时会在纯黑地球周围留一圈橙光。非末地恒 1.0。
-    sunGlow *= endEclipse;
-    // 末地是真空：没有大气就没有日冕瓣（否则 0.53° 的小盘会被 ±8° 的瓣糊成
-    // 一大团亮斑，就是用户报的"太阳太大"）。非末地乘 1.0，逐位不变。
-    sunGlow *= isEnd ? END_SUN_GLOW_SCALE : 1.0;
+    // 2026-12-01: Solar aureole is now computed purely by Cornette-Shanks Mie scattering in SkyView LUT.
+    vec3 sunGlow = vec3(0.0);
 #if WATER_SKY_SUN_OCCLUSION
-    // 阴影水面的反射：日冕瓣同样不可见（否则会从墙顶/屋檐边缘漏成白斑）。
     if((payload.state & RT_STATE_NO_SUN_GLOW_BIT) != 0u)
     {
-        sunGlow = vec3(0.0);
-        // 日盘/日冕是解析项，LUT 天空里还烘着一块米氏日晕（太阳旁亮一两个
-        // 数量级的前向瓣）。只关解析项的话，反射天空里仍会留下那块白斑 ——
-        // 按烘焙时算好的亮度占比把这一份一起减掉（不是整片压天空）。
         if(!isEnd)
         {
             skyColor *= 1.0 - skyAureoleRatio;
@@ -1515,6 +1483,11 @@ void main() {
 #endif
 
     vec3 finalColor = skyColor + sunDisk + moonDisk + sunGlow;
+    // 2026-11-30：彩虹（逐像素窄带，见 skyRainbowRadiance 的注释）。
+    if(!isEnd)
+    {
+        finalColor += skyRainbowRadiance(rayDir, sunDir, sunElevation);
+    }
 
     // =====================================================
     // 2026-11-16 冰晕 / 幻日 / 月晕 / 月华（常量与成因见本文件上方）
@@ -1535,18 +1508,24 @@ void main() {
             {
                 const float sunAngle = acos(clamp(dot(rayDir, sunDir), -1.0, 1.0));
 
-                // 22° 环：真实色散（相对峰值 22.5° 的逐通道偏移）。
-                // 太阳强 ⇒ 色比月晕明显得多，这就是日晕留彩色、月晕纯白的原因。
-                const vec3 sunHalo = haloRingProfile(sunAngle,
-                    vec3(-0.0167, -0.0115, -0.0023));
-                const float sunPatch = haloPatchiness(rayDir,
-                    max(uintBitsToFloat(cam.padding), 0.0) * 0.02);
+                // 2026-11-30：STRENGTH=0 时整段（环 + 环内压暗）被消除。
+                // 环内压暗必须一起关 —— 只把环的加性项清零、留着压暗，太阳周围
+                // 仍会是一片被抽走亮度的圆盘 + 一圈可见边界，就是用户说的"很糊"。
+                if(ICE_HALO_STRENGTH > 0.0)
+                {
+                    // 22° 环：真实色散（相对峰值 22.5° 的逐通道偏移）。
+                    // 太阳强 ⇒ 色比月晕明显得多，这就是日晕留彩色、月晕纯白的原因。
+                    const vec3 sunHalo = haloRingProfile(sunAngle,
+                        vec3(-0.0167, -0.0115, -0.0023));
+                    const float sunPatch = haloPatchiness(rayDir,
+                        max(uintBitsToFloat(cam.padding), 0.0) * 0.02);
 
-                finalColor += sunHalo * sunPatch * vec3(1.00, 0.955, 0.92) *
-                    (ICE_HALO_STRENGTH * iceGate);
-                // 环内压暗：让环"从天空里长出来"，而不是贴上去的描边。
-                finalColor *= 1.0 - ICE_HALO_INSIDE_DIM *
-                    haloInsideDim(sunAngle) * iceGate;
+                    finalColor += sunHalo * sunPatch * vec3(1.00, 0.955, 0.92) *
+                        (ICE_HALO_STRENGTH * iceGate);
+                    // 环内压暗：让环"从天空里长出来"，而不是贴上去的描边。
+                    finalColor *= 1.0 - ICE_HALO_INSIDE_DIM *
+                        haloInsideDim(sunAngle) * iceGate;
+                }
 
                 // 幻日：太阳越低越亮（高太阳时幻日升高并变淡）。
                 const float dogGate = iceGate *

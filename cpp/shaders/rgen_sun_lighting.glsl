@@ -23,11 +23,25 @@
 #define SUN_RAY_NORMAL_BIAS 0.02
 #endif
 
+#if !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_LOC_NEE_ONLY)
+#ifndef WATER_TRANSMITTED_SOFT_SHADOW
+#define WATER_TRANSMITTED_SOFT_SHADOW 1
+#endif
+#ifndef SUN_SHADOW_SOFT_APERTURE
+#define SUN_SHADOW_SOFT_APERTURE 0.030
+#endif
+#ifndef SUN_SHADOW_HARD
+#define SUN_SHADOW_HARD 0
+#endif
+
 // 2026-11-27 (Batch AE): Optional scalar capture of sunTransmittance for
 // immediate reuse by underwater caustics (avoids duplicate water-sun trace).
 bool g_captureDirectSunTrans = false;
 bool g_capturedDirectSunValid = false;
 vec3 g_capturedDirectSunTrans = vec3(0.0);
+// 2026-11-29 (Batch AV): Blue-noise finite sun-disk soft shadow sampling for
+// transmitted water/glass opaque receivers (disabled for reflections).
+bool g_useSoftSunDiskShadow = false;
 
 vec3 evaluateDirectSunLightingInMedium(
     vec3 hitPos,
@@ -76,14 +90,42 @@ vec3 evaluateDirectSunLightingInMedium(
         return vec3(0.0);
     }
 
+    vec3 shadowL = L;
+#if !SUN_SHADOW_HARD && WATER_TRANSMITTED_SOFT_SHADOW && !defined(ORION_K2I_COMPOSE_COMPUTE)
+    if(g_useSoftSunDiskShadow && L.y > 0.01)
+    {
+        vec3 diskUp = abs(L.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 diskT = normalize(cross(diskUp, L));
+        vec3 diskB = cross(L, diskT);
+        float sunDiskAperture =
+            (cam.sssParams.y > 1.0e-6)
+                ? cam.sssParams.y
+                : SUN_SHADOW_SOFT_APERTURE;
+        uvec2 bnPx = rtLogicalPixelCoord();
+        float r0 = glassBlueNoiseSample(bnPx, cam.frameCount, 71u);
+        float r1 = glassBlueNoiseSample(bnPx, cam.frameCount, 72u);
+        float ang = 6.2831853 * r0;
+        float rad = sqrt(r1) * sunDiskAperture;
+        vec3 candL = normalize(L + (diskT * cos(ang) + diskB * sin(ang)) * rad);
+        if(candL.y > 0.005 && dot(N, candL) > 0.0)
+        {
+            shadowL = candL;
+        }
+    }
+#endif
+
     const vec3 sunRayOrigin =
         hitPos +
         N * SUN_RAY_NORMAL_BIAS +
-        L * 0.001;
+        shadowL * 0.001;
 
+#if !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0) && !defined(ORION_K2_LOC_GLOSSY_ONLY)
     vec3 sunTransmittance = startInWater
-        ? traceSunTransmittanceThroughWater(sunRayOrigin, L)
-        : traceSunTransmittanceAir(sunRayOrigin, L);
+        ? traceSunTransmittanceThroughWater(sunRayOrigin, shadowL)
+        : traceSunTransmittanceAir(sunRayOrigin, shadowL);
+#else
+    vec3 sunTransmittance = traceSunTransmittanceAir(sunRayOrigin, shadowL);
+#endif
 
     if(g_captureDirectSunTrans)
     {
@@ -239,9 +281,13 @@ vec3 evaluateDirectSunLightingDiffuseInMedium(
         N * SUN_RAY_NORMAL_BIAS +
         L * 0.001;
 
+#if !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0) && !defined(ORION_K2_LOC_GLOSSY_ONLY)
     vec3 sunTransmittance = startInWater
         ? traceSunTransmittanceThroughWater(sunRayOrigin, L)
         : traceSunTransmittanceAir(sunRayOrigin, L);
+#else
+    vec3 sunTransmittance = traceSunTransmittanceAir(sunRayOrigin, L);
+#endif
 
     if(max(sunTransmittance.r, max(sunTransmittance.g, sunTransmittance.b)) <= 1.0e-5)
     {
@@ -324,8 +370,10 @@ const int MAX_PRIMARY_LOCAL_LIGHTS =
 // Each selected light uses exactly 1 real 2.0x2.0 cube-area
 // surface sample and at most 1 visibility ray.
 // =====================================================
+// 329:     MAX_SECONDARY_LOCAL_LIGHTS =
 const int MAX_SECONDARY_LOCAL_LIGHTS =
     2;
+#endif
 
 
 // =============================================================================

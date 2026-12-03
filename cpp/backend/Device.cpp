@@ -376,32 +376,12 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initDeviceHandlesNat
 
 
         std::cout
-            << "[RR-6.5.2] create SDR post pipeline"
+            << "[POST] create display post pipeline (SDR + HDR10)"
             << std::endl;
 
-        createSDRPostPipeline();
+        createDisplayPostPipeline();
 
         prewarmVertexStagingPool();
-
-        std::cout
-            << "[RR-6.6] create HDR10 display pipeline"
-            << std::endl;
-
-        try
-        {
-            createHDRPostPipeline();
-        }
-        catch(const std::exception& e)
-        {
-            fprintf(
-                stderr,
-                "[RR-6.6 PIPELINE] FAILED: %s\n",
-                e.what()
-            );
-
-            g_hdrPostPipeline =
-                VK_NULL_HANDLE;
-        }
 
 
         std::cout

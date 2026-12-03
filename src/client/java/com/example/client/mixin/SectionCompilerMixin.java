@@ -1375,14 +1375,43 @@ public class SectionCompilerMixin {
                         )
                         : 0;
 
+                // Remap clear glass (Blocks.GLASS / GLASS_PANE) UVs to the non-cutout white_stained_glass
+                // atlas rect to eliminate alpha-0 noise while preserving marker=2 (vec3(1.0) colorless
+                // transmission) and GLASS_FLAT_CUBE_BIT.
+                final boolean remapClearGlassCleanUv =
+                        flatGlassWindow && PBRAtlasStorage.clearGlassCleanUvValid;
                 final int glassPadValue =
                         connectMask |
                                 (flatGlassWindow ? GLASS_FLAT_CUBE_BIT : 0);
+
+                float minU = 0.0f;
+                float spanU = 1.0f;
+                float minV = 0.0f;
+                float spanV = 1.0f;
+                if (remapClearGlassCleanUv) {
+                    minU = Math.min(Math.min(u[0], u[1]), Math.min(u[2], u[3]));
+                    final float maxU = Math.max(Math.max(u[0], u[1]), Math.max(u[2], u[3]));
+                    minV = Math.min(Math.min(v[0], v[1]), Math.min(v[2], v[3]));
+                    final float maxV = Math.max(Math.max(v[0], v[1]), Math.max(v[2], v[3]));
+                    spanU = Math.max(maxU - minU, 1.0e-7f);
+                    spanV = Math.max(maxV - minV, 1.0e-7f);
+                }
 
                 for (int vertex = 0; vertex < 4; ++vertex) {
                     final int vertexBase =
                             (quad * 4 + vertex) *
                                     stride;
+
+                    if (remapClearGlassCleanUv) {
+                        final float nu = PBRAtlasStorage.clearGlassCleanU0 +
+                                ((u[vertex] - minU) / spanU) *
+                                        (PBRAtlasStorage.clearGlassCleanU1 - PBRAtlasStorage.clearGlassCleanU0);
+                        final float nv = PBRAtlasStorage.clearGlassCleanV0 +
+                                ((v[vertex] - minV) / spanV) *
+                                        (PBRAtlasStorage.clearGlassCleanV1 - PBRAtlasStorage.clearGlassCleanV0);
+                        vertices.putFloat(vertexBase + 16, nu);
+                        vertices.putFloat(vertexBase + 20, nv);
+                    }
 
                     if (!markerAlreadyWritten) {
                         vertices.put(

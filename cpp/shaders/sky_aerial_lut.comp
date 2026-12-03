@@ -1,0 +1,143 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// =============================================================================
+// sky_aerial_lut.comp — Hillaire 2020 3D Aerial Perspective Volume (32 x 32 x 32)
+// Dispatched as 4x4x1 workgroups of 8x8x1; each thread marches front-to-back
+// through all 32 quadratic-depth slices (0..16 km) and stores (inScatter.rgb, T).
+// =============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define PI 3.14159265359
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image3D aerialOut;
+layout(set = 0, binding = 2) uniform sampler2D skyHilTransmittanceLut;
+layout(set = 0, binding = 3) uniform sampler2D skyHilMultiScatterLut;
+
+#include "sky_hillaire_lut.glsl"
+#include "sky_sun_common.glsl"
+#include "sky_model_common.glsl"
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 size = imageSize(aerialOut);
+    if(pixel.x >= size.x || pixel.y >= size.y)
+    {
+        return;
+    }
+
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+
+    if(abs(cam.weatherParams.z - 1.0) >= 0.25 || atmo.aerialScale <= 1.0e-4)
+    {
+        for(int z = 0; z < size.z; ++z)
+        {
+            imageStore(aerialOut, ivec3(pixel, z), vec4(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size.xy);
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+    vec3 viewTarget = abs(target.w) > 1.0e-6 ? target.xyz / target.w : target.xyz;
+    vec3 rayDir = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
+
+    vec3 sunDir = sunDirection();
+    vec3 moonDir = moonEclipticDirectionAt(
+        moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+
+    float camAltKm = max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+    float rCamKm = SKY_HIL_BOTTOM_KM + camAltKm;
+    vec3 origin = vec3(0.0, rCamKm, 0.0);
+
+    float cosSun = dot(rayDir, sunDir);
+    float rayleighPhaseSun = skyHilRayleighPhase(cosSun);
+    float miePhaseSun = skyHilMiePhase(cosSun, atmo.mieG);
+
+    float cosMoon = dot(rayDir, moonDir);
+    float rayleighPhaseMoon = skyHilRayleighPhase(cosMoon);
+    float miePhaseMoon = skyHilMiePhase(cosMoon, atmo.mieG);
+
+    float moonFloor = cam.moonParams.z > 0.5 ? clamp(cam.moonParams.x, 0.0, 1.0) : 0.35;
+    float moonIllum = skyModelMoonPhaseDim(cam.sssParams.z, moonFloor);
+    float moonStrength = cam.cloudMoonParams.x >= 0.0 ? clamp(cam.cloudMoonParams.x, 0.0, 3.0) : 1.0;
+    float moonIrr = (moonDir.y > -0.15) ? (atmo.moonIrradianceTOA * moonIllum * moonStrength) : 0.0;
+    float sunIrr = (sunDir.y > -0.25) ? atmo.sunIrradianceTOA : 0.0;
+
+    float rainSkyScale = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
+    float rain = clamp(cam.weatherParams.x * rainSkyScale, 0.0, 1.0);
+    float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
+    float weatherDensityMul = atmo.aerialScale * (1.0 + 2.5 * rain * rain);
+
+    vec3 accumScatter = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+
+    for(int z = 0; z < size.z; ++z)
+    {
+        float slice0 = (z == 0) ? 0.0 : (float(z) - 0.5) / float(size.z);
+        float slice1 = (float(z) + 0.5) / float(size.z);
+        float d0 = skyHilApSliceToDistKm(slice0);
+        float d1 = skyHilApSliceToDistKm(slice1);
+        float segLen = max(d1 - d0, 1.0e-5);
+        float subStep = segLen * 0.5;
+
+        for(int s = 0; s < 2; ++s)
+        {
+            float t = d0 + (float(s) + 0.5) * subStep;
+            vec3 pos = origin + rayDir * t;
+            float rad = length(pos);
+            float alt = rad - SKY_HIL_BOTTOM_KM;
+
+            vec3 sigmaR;
+            vec3 sigmaMs;
+            vec3 sigmaExt;
+            skyHilSampleMedium(atmo, alt, sigmaR, sigmaMs, sigmaExt);
+            sigmaR *= weatherDensityMul;
+            sigmaMs *= weatherDensityMul;
+            sigmaExt *= weatherDensityMul;
+
+            vec3 source = vec3(0.0);
+            if(sunIrr > 0.0)
+            {
+                float muSun = clamp(dot(pos / rad, sunDir), -1.0, 1.0);
+                vec3 sunT = skyHilTransmittanceToSun(skyHilTransmittanceLut, rad, muSun);
+                vec3 sunMs = skyHilSampleMultiScatter(skyHilMultiScatterLut, rad, muSun);
+                source += sunIrr * (
+                    (sigmaR * rayleighPhaseSun + sigmaMs * miePhaseSun) * sunT +
+                    (sigmaR + sigmaMs) * (sunMs * atmo.multiScatterScale));
+            }
+            if(moonIrr > 0.0)
+            {
+                float muMoon = clamp(dot(pos / rad, moonDir), -1.0, 1.0);
+                vec3 moonT = skyHilTransmittanceToSun(skyHilTransmittanceLut, rad, muMoon);
+                vec3 moonMs = skyHilSampleMultiScatter(skyHilMultiScatterLut, rad, muMoon);
+                source += moonIrr * vec3(0.84, 0.90, 1.02) * (
+                    (sigmaR * rayleighPhaseMoon + sigmaMs * miePhaseMoon) * moonT +
+                    (sigmaR + sigmaMs) * (moonMs * atmo.multiScatterScale));
+            }
+
+            vec3 stepT = exp(-subStep * sigmaExt);
+            vec3 integ = (source - source * stepT) / max(sigmaExt, vec3(1.0e-7));
+            accumScatter += throughput * integ;
+            throughput *= stepT;
+        }
+
+        // Apply same overcast desaturation/dimming to inScatter as sky_atmosphere.comp
+        float lumaS = dot(accumScatter, vec3(0.2126, 0.7152, 0.0722));
+        vec3 finalScatter = mix(accumScatter, vec3(lumaS), rain * 0.55) *
+            mix(1.0, 0.35, rain) *
+            mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
+        float scalarT = clamp(dot(throughput, vec3(1.0 / 3.0)), 0.0, 1.0);
+        imageStore(aerialOut, ivec3(pixel, z),
+            vec4(clamp(finalScatter, vec3(0.0), vec3(65000.0)), scalarT));
+    }
+}

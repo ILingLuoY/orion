@@ -437,6 +437,9 @@ void updateRRGBufferDescriptors()
             VK_NULL_HANDLE ||
 
         g_rrStableRadianceView ==
+            VK_NULL_HANDLE ||
+
+        g_rrSpecularMotionView ==
             VK_NULL_HANDLE
     )
     {
@@ -460,7 +463,7 @@ void updateRRGBufferDescriptors()
         g_rrSpecularHitDistanceView;
 
     infos[4].imageView =
-        g_rrStableRadianceView;
+        g_rrSpecularMotionView;
 
 
     for(uint32_t i = 0; i < 5; ++i)
@@ -814,13 +817,8 @@ void createRRGBufferImages(
 
 
     writeStableRadianceDisplayBinding(
-        g_sdrPostDescriptorSet,
-        "sdrpost"
-    );
-
-    writeStableRadianceDisplayBinding(
-        g_hdrEncodeDescriptorSet,
-        "hdrencode"
+        g_displayPostDescriptorSet,
+        "displaypost"
     );
 
 
@@ -1817,13 +1815,12 @@ void ensureSharcUpdatePipeline()
         {
             updateRgen = loadSpv("shaders/rt_test_sharc_update.rgen.spv");
         }
-        auto chit = loadSpv("shaders/rt_test.rchit.spv");
+        auto chit = loadSpv("shaders/rt_secondary_gi.rchit.spv");
         auto miss = loadSpv("shaders/rt_test_nocloud.rmiss.spv");
-        auto ahit = loadSpv("shaders/rt_test.rahit.spv");
-        auto translucentChit = loadSpv("shaders/rt_test_translucent.rchit.spv");
-        auto translucentAhit = loadSpv("shaders/rt_test_translucent.rahit.spv");
+        auto ahit = loadSpv("shaders/rt_secondary.rahit.spv");
+        auto translucentAhit = loadSpv("shaders/rt_secondary_translucent.rahit.spv");
 
-        VkShaderModule mods[6]{};
+        VkShaderModule mods[5]{};
         const char* entry = "main";
         VkShaderModuleCreateInfo mci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         auto makeModule = [&](const std::vector<uint8_t>& code, VkShaderModule& out)
@@ -1837,19 +1834,19 @@ void ensureSharcUpdatePipeline()
         makeModule(chit, mods[1]);
         makeModule(miss, mods[2]);
         makeModule(ahit, mods[3]);
-        makeModule(translucentChit, mods[4]);
-        makeModule(translucentAhit, mods[5]);
+        makeModule(translucentAhit, mods[4]);
 
         VkPipelineShaderStageCreateInfo stages[6]{};
         const VkShaderStageFlagBits stageKinds[6] = {
             VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
             VK_SHADER_STAGE_MISS_BIT_KHR, VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
             VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, VK_SHADER_STAGE_ANY_HIT_BIT_KHR };
+        const uint32_t stageModules[6] = { 0u, 1u, 2u, 3u, 1u, 4u };
         for(uint32_t i = 0u; i < 6u; ++i)
         {
             stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stages[i].stage = stageKinds[i];
-            stages[i].module = mods[i];
+            stages[i].module = mods[stageModules[i]];
             stages[i].pName = entry;
         }
 
@@ -1895,7 +1892,7 @@ void ensureSharcUpdatePipeline()
                   &g_sharcUpdatePipeline),
               "Failed to create SHaRC update RT pipeline");
 
-        for(uint32_t i = 0u; i < 6u; ++i)
+        for(uint32_t i = 0u; i < 5u; ++i)
         {
             vkDestroyShaderModule(g_device, mods[i], nullptr);
         }
@@ -2199,21 +2196,29 @@ static void recordSharcResolveImpl(VkCommandBuffer cmd, bool skipLeadingBarrier)
             0u, 1u, &g_rayTracingDescriptorSet,
             0u, nullptr);
 
-        const uint32_t sliceStride = (parity <= 1u) ? 2u : 1u;
-        const uint32_t sliceOffset = (sliceStride > 1u)
+        const uint32_t sliceCount = (parity <= 1u) ? 2u : 1u;
+        const uint32_t sliceIdx = (sliceCount > 1u)
             ? static_cast<uint32_t>(g_perfL10FrameSerial & 1u)
             : 0u;
-        const uint32_t sharcPush[2] = { sliceStride, sliceOffset };
-        vkCmdPushConstants(
-            cmd, g_sharcResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-            0u, sizeof(sharcPush), sharcPush);
-
+        const uint32_t entriesPerSlice =
+            (g_sharcEntryCountResolved + sliceCount - 1u) / sliceCount;
+        const uint32_t sliceBase = sliceIdx * entriesPerSlice;
         const uint32_t sliceEntries =
-            (g_sharcEntryCountResolved + sliceStride - 1u) / sliceStride;
-        const uint32_t sharcResolveGroups =
-            (sliceEntries + 255u) / 256u;
+            (sliceBase < g_sharcEntryCountResolved)
+                ? std::min(entriesPerSlice, g_sharcEntryCountResolved - sliceBase)
+                : 0u;
+        if(sliceEntries > 0u)
+        {
+            const uint32_t sharcPush[2] = { sliceBase, sliceEntries };
+            vkCmdPushConstants(
+                cmd, g_sharcResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                0u, sizeof(sharcPush), sharcPush);
 
-        vkCmdDispatch(cmd, sharcResolveGroups, 1u, 1u);
+            const uint32_t sharcResolveGroups =
+                (sliceEntries + 255u) / 256u;
+
+            vkCmdDispatch(cmd, sharcResolveGroups, 1u, 1u);
+        }
     }
 
     sharcCacheBarrier(
@@ -2911,6 +2916,11 @@ void destroyK2iCompactResources()
         vkDestroyPipeline(g_device, g_k2MegaCompactPipeline, nullptr);
         g_k2MegaCompactPipeline = VK_NULL_HANDLE;
     }
+    if(g_k2MatResolvePipeline != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(g_device, g_k2MatResolvePipeline, nullptr);
+        g_k2MatResolvePipeline = VK_NULL_HANDLE;
+    }
     if(s_k2iCompactPipelineLayout != VK_NULL_HANDLE)
     {
         vkDestroyPipelineLayout(g_device, s_k2iCompactPipelineLayout, nullptr);
@@ -2944,6 +2954,7 @@ void destroyK2iCompactResources()
     g_k1GlassCompactPipelineFailed = false;
     g_sharcCompactPipelineFailed = false;
     g_k2MegaCompactPipelineFailed = false;
+    g_k2MatResolvePipelineFailed = false;
 }
 
 void ensureK2iCompactResources(uint32_t width, uint32_t height)
@@ -3038,7 +3049,8 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
     if(s_k2iCompactPipelineLayout == VK_NULL_HANDLE &&
        (!g_k2iCompactPipelineFailed || !g_k2locCompactPipelineFailed ||
         !g_k1GlassCompactPipelineFailed || !g_sharcCompactPipelineFailed ||
-        !g_k2MegaCompactPipelineFailed || !s_k2iComposePipelineFailed))
+        !g_k2MegaCompactPipelineFailed || !g_k2MatResolvePipelineFailed ||
+        !s_k2iComposePipelineFailed))
     {
         try
         {
@@ -3059,6 +3071,7 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
             g_k1GlassCompactPipelineFailed = true;
             g_sharcCompactPipelineFailed = true;
             g_k2MegaCompactPipelineFailed = true;
+            g_k2MatResolvePipelineFailed = true;
             s_k2iComposePipelineFailed = true;
             RTLog(std::string("[K2-I COMPACT] compute layout 创建失败: ") + error.what());
         }
@@ -3128,6 +3141,11 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
             "[K2-MEGA COMPACT] compute 管线",
             g_k2MegaCompactPipeline,
             g_k2MegaCompactPipelineFailed);
+        ensureCompactComputePipeline(
+            "shaders/rt_k2_mat_resolve.comp.spv",
+            "[K2-MAT-RESOLVE] compute 管线",
+            g_k2MatResolvePipeline,
+            g_k2MatResolvePipelineFailed);
         ensureCompactComputePipeline(
             "shaders/rt_test_k2i_compose.comp.spv",
             "[K2-I COMPACT] compose compute 管线",
@@ -3200,6 +3218,11 @@ void destroyK1K2Pipeline()
     {
         vkDestroyPipeline(g_device, g_k2sunAPipeline, nullptr);
         g_k2sunAPipeline = VK_NULL_HANDLE;
+    }
+    if(g_k2WaterPipeline != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(g_device, g_k2WaterPipeline, nullptr);
+        g_k2WaterPipeline = VK_NULL_HANDLE;
     }
     if(g_k2sunBPipeline != VK_NULL_HANDLE)
     {
@@ -3331,6 +3354,7 @@ void ensureK1K2Pipelines()
     const bool k2TransportReady =
         k2Four
             ? (g_k2sunAPipeline != VK_NULL_HANDLE &&
+               g_k2WaterPipeline != VK_NULL_HANDLE &&
                g_k2sunBPipeline != VK_NULL_HANDLE &&
                g_k2locNeePipeline != VK_NULL_HANDLE &&
                g_k2locGlossyPipeline != VK_NULL_HANDLE &&
@@ -3427,6 +3451,10 @@ void ensureK1K2Pipelines()
             ? loadRgen("shaders/rt_test_k2sunA_ser.rgen.spv",
                        "shaders/rt_test_k2sunA.rgen.spv")
             : std::vector<uint8_t>{};
+        auto k2WaterCode = k2Four
+            ? loadRgen("shaders/rt_test_k2water_ser.rgen.spv",
+                       "shaders/rt_test_k2water.rgen.spv")
+            : std::vector<uint8_t>{};
         auto k2sunBCode = k2Four
             ? loadSpv("shaders/rt_test_k2sunB.rgen.spv")
             : std::vector<uint8_t>{};
@@ -3471,11 +3499,16 @@ void ensureK1K2Pipelines()
         auto chit = loadSpv("shaders/rt_test.rchit.spv");
         auto k1Chit = loadSpv("shaders/rt_test_k1.rchit.spv");
         auto k1PrimaryChit = loadSpv("shaders/rt_test_k1_primary.rchit.spv");
+        auto visDummyChit = loadSpv("shaders/rt_vis_dummy.rchit.spv");
+        auto visOnlyMiss = loadSpv("shaders/rt_vis_only.rmiss.spv");
+        auto secondaryGiChit = loadSpv("shaders/rt_secondary_gi.rchit.spv");
         auto miss = loadSpv("shaders/rt_test.rmiss.spv");
         auto nocloudMiss = loadSpv("shaders/rt_test_nocloud.rmiss.spv");
         auto ahit = loadSpv("shaders/rt_test.rahit.spv");
+        auto secondaryAhit = loadSpv("shaders/rt_secondary.rahit.spv");
         auto translucentChit = loadSpv("shaders/rt_test_translucent.rchit.spv");
         auto translucentAhit = loadSpv("shaders/rt_test_translucent.rahit.spv");
+        auto secondaryTranslucentAhit = loadSpv("shaders/rt_secondary_translucent.rahit.spv");
         // D1：材质 callable（仅非拆分的单发 K2 挂；所有 k2Split 档都走内联
         // ORION_K2_MATERIAL_INLINE，绝不调 executeCallableEXT，摘掉 145 KB 死模块与 SBT 槽位）
         const bool includeMaterialCallable = !k2Split;
@@ -3497,8 +3530,9 @@ void ensureK1K2Pipelines()
         makeModule(k1GlassCode, mods[14]);
         if(k2Four)
         {
-            // Batch U：SUNA / SUNB / LOC_NEE / LOC_GLOSSY / K2I
+            // Batch U + AJ: SUNA / WATER / SUNB / LOC_NEE / LOC_GLOSSY / K2I
             makeModule(k2sunACode, mods[9]);
+            makeModule(k2WaterCode, mods[17]);
             makeModule(k2sunBCode, mods[10]);
             makeModule(k2locNeeCode, mods[15]);
             makeModule(k2locGlossyCode, mods[16]);
@@ -3523,10 +3557,20 @@ void ensureK1K2Pipelines()
         makeModule(k1Chit, mods[3]);
         VkShaderModule k1PrimaryChitMod = VK_NULL_HANDLE;
         makeModule(k1PrimaryChit, k1PrimaryChitMod);
+        VkShaderModule visDummyChitMod = VK_NULL_HANDLE;
+        makeModule(visDummyChit, visDummyChitMod);
+        VkShaderModule visOnlyMissMod = VK_NULL_HANDLE;
+        makeModule(visOnlyMiss, visOnlyMissMod);
+        VkShaderModule secondaryGiChitMod = VK_NULL_HANDLE;
+        makeModule(secondaryGiChit, secondaryGiChitMod);
         makeModule(miss, mods[4]);
         makeModule(ahit, mods[5]);
+        VkShaderModule secondaryAhitMod = VK_NULL_HANDLE;
+        makeModule(secondaryAhit, secondaryAhitMod);
         makeModule(translucentChit, mods[6]);
         makeModule(translucentAhit, mods[7]);
+        VkShaderModule secondaryTranslucentAhitMod = VK_NULL_HANDLE;
+        makeModule(secondaryTranslucentAhit, secondaryTranslucentAhitMod);
         if(includeMaterialCallable)
         {
             makeModule(materialCode, mods[8]);
@@ -3637,8 +3681,10 @@ void ensureK1K2Pipelines()
               "Failed to create K1 RT pipeline");
         OrionLogPipelineStats("k1-primary", g_k1Pipeline);
 
-        // Batch U: K1-Glass 独立稀疏腿（保留 k1Chit + translucentChit + 含云 miss）
+        // Batch U + AM-2: K1-Glass 独立稀疏腿（主玻璃保留 translucentChit + 含云 miss，
+        // 玻璃后方与反射的不透明/水体次级命中走精简 rt_secondary_gi.rchit）。
         stages1[0].module = mods[14];
+        stages1[1].module = secondaryGiChitMod;
         {
             RTLogFlushed("[K1/K2] leg k1-glass compiling...");
             VkRayTracingPipelineCreateInfoKHR glassPci = pci;
@@ -3662,6 +3708,7 @@ void ensureK1K2Pipelines()
             }
             OrionLogPipelineStats("k1-glass", g_k1GlassPipeline);
         }
+        stages1[1].module = mods[3];
 
         if(k2Split)
         {
@@ -3683,42 +3730,52 @@ void ensureK1K2Pipelines()
                     const char* plainSpv;
                     VkShaderModule* mod;
                     VkPipeline* out;
-                    bool useNocloudMiss;
+                    VkShaderModule opaqueChit;
+                    VkShaderModule missMod;
+                    VkShaderModule translucentChit;
+                    VkShaderModule opaqueAhit;
+                    VkShaderModule translucentAhit;
                 };
                 const K2LegDef k2LegsFour[] = {
                     {"k2sunA-direct", "shaders/rt_test_k2sunA.rgen.spv",
-                     &mods[9], &g_k2sunAPipeline, false},
+                     &mods[9], &g_k2sunAPipeline, mods[2], mods[4], mods[6], mods[5], mods[7]},
+                    {"k2-water", "shaders/rt_test_k2water.rgen.spv",
+                     &mods[17], &g_k2WaterPipeline, mods[2], mods[4], mods[6], mods[5], mods[7]},
                     {"k2sunB-direct", "shaders/rt_test_k2sunB.rgen.spv",
-                     &mods[10], &g_k2sunBPipeline, true},
+                     &mods[10], &g_k2sunBPipeline, visDummyChitMod, mods[13], visDummyChitMod, mods[5], mods[7]},
                     {"k2loc-nee", "shaders/rt_test_k2loc_nee.rgen.spv",
-                     &mods[15], &g_k2locNeePipeline, true},
+                     &mods[15], &g_k2locNeePipeline, visDummyChitMod, visOnlyMissMod, visDummyChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
                     {"k2loc-glossy", "shaders/rt_test_k2loc_glossy.rgen.spv",
-                     &mods[16], &g_k2locGlossyPipeline, false},
+                     &mods[16], &g_k2locGlossyPipeline, secondaryGiChitMod, mods[4], secondaryGiChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
                     {"k2i-indirect", "shaders/rt_test_k2i.rgen.spv",
-                     &mods[12], &g_k2iPipeline, true},
+                     &mods[12], &g_k2iPipeline, secondaryGiChitMod, mods[13], secondaryGiChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
                 };
                 const K2LegDef k2LegsThree[] = {
                     {"k2sun-direct", "shaders/rt_test_k2sun.rgen.spv",
-                     &mods[9], &g_k2sunPipeline, false},
+                     &mods[9], &g_k2sunPipeline, mods[2], mods[4], mods[6], mods[5], mods[7]},
                     {"k2loc-local", "shaders/rt_test_k2loc.rgen.spv",
-                     &mods[10], &g_k2locPipeline, false},
+                     &mods[10], &g_k2locPipeline, mods[2], mods[4], mods[6], mods[5], mods[7]},
                     {"k2i-indirect", "shaders/rt_test_k2i.rgen.spv",
-                     &mods[11], &g_k2iPipeline, true},
+                     &mods[11], &g_k2iPipeline, secondaryGiChitMod, mods[13], secondaryGiChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
                 };
                 const K2LegDef* k2Legs =
                     k2Four ? k2LegsFour : k2LegsThree;
                 const uint32_t k2LegCountCreate =
-                    k2Four ? 5u : 3u;
+                    k2Four ? 6u : 3u;
                 for(uint32_t legIdx = 0u; legIdx < k2LegCountCreate; ++legIdx)
                 {
                     const K2LegDef& leg = k2Legs[legIdx];
                     RTLogFlushed(
                         std::string("[K1/K2] leg ") +
                         std::to_string(legIdx + 2u) + "/" +
-                        (k2Four ? "6" : "4") + " " + leg.tag +
+                        (k2Four ? "7" : "4") + " " + leg.tag +
                         " compiling...");
                     stages2[0].module = *leg.mod;
-                    stages2[2].module = leg.useNocloudMiss ? mods[13] : mods[4];
+                    stages2[1].module = leg.opaqueChit;
+                    stages2[2].module = leg.missMod;
+                    stages2[3].module = leg.opaqueAhit;
+                    stages2[4].module = leg.translucentChit;
+                    stages2[5].module = leg.translucentAhit;
                     VkResult r = tryCreateSplit(
                         leg.tag, getSharedPipelineCache(), leg.out);
                     if(*leg.out == VK_NULL_HANDLE && serShaderRequested)
@@ -3738,6 +3795,8 @@ void ensureK1K2Pipelines()
                                   leg.tag + " RT pipeline").c_str());
                     }
                 }
+                stages2[3].module = mods[5];
+                stages2[5].module = mods[7];
             }
             else
             {
@@ -3866,6 +3925,7 @@ void ensureK1K2Pipelines()
         if(k2Four)
         {
             OrionLogPipelineStats("k2sunA-direct", g_k2sunAPipeline);
+            OrionLogPipelineStats("k2-water", g_k2WaterPipeline);
             OrionLogPipelineStats("k2sunB-direct", g_k2sunBPipeline);
             OrionLogPipelineStats("k2loc-nee", g_k2locNeePipeline);
             OrionLogPipelineStats("k2loc-glossy", g_k2locGlossyPipeline);
@@ -3892,6 +3952,11 @@ void ensureK1K2Pipelines()
             vkDestroyShaderModule(g_device, mods[i], nullptr);
         }
         vkDestroyShaderModule(g_device, k1PrimaryChitMod, nullptr);
+        vkDestroyShaderModule(g_device, visDummyChitMod, nullptr);
+        vkDestroyShaderModule(g_device, visOnlyMissMod, nullptr);
+        vkDestroyShaderModule(g_device, secondaryGiChitMod, nullptr);
+        vkDestroyShaderModule(g_device, secondaryAhitMod, nullptr);
+        vkDestroyShaderModule(g_device, secondaryTranslucentAhitMod, nullptr);
 
         auto getHandles =
             reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(
@@ -3918,7 +3983,7 @@ void ensureK1K2Pipelines()
         // ④ SBT 按腿泛化：K1 之后每条 K2 腿各占一套 raygen/miss/hit/callable
         // 记录（句柄按管线区分，不能互借）。腿表：⑤ 四腿=SUNA/SUNB/LOC/I，
         // 三腿=SUN/LOC/I，两腿=D/I（③ 回退档），单发=K2。
-        constexpr uint32_t kMaxExtraLegs = 6u;
+        constexpr uint32_t kMaxExtraLegs = 7u;
         VkPipeline k2LegPipelines[kMaxExtraLegs]{};
         VkStridedDeviceAddressRegionKHR* k2LegRaygen[kMaxExtraLegs]{};
         VkStridedDeviceAddressRegionKHR* k2LegMiss[kMaxExtraLegs]{};
@@ -3944,6 +4009,8 @@ void ensureK1K2Pipelines()
         {
             pushExtraLeg(g_k2sunAPipeline, &g_k2sunARaygenRegion, &g_k2sunAMissRegion,
                          &g_k2sunAHitRegion, &g_k2sunACallableRegion);
+            pushExtraLeg(g_k2WaterPipeline, &g_k2WaterRaygenRegion, &g_k2WaterMissRegion,
+                         &g_k2WaterHitRegion, &g_k2WaterCallableRegion);
             pushExtraLeg(g_k2sunBPipeline, &g_k2sunBRaygenRegion, &g_k2sunBMissRegion,
                          &g_k2sunBHitRegion, &g_k2sunBCallableRegion);
             pushExtraLeg(g_k2locNeePipeline, &g_k2locNeeRaygenRegion, &g_k2locNeeMissRegion,
@@ -4022,6 +4089,7 @@ void ensureK1K2Pipelines()
 
         std::vector<uint8_t> handles1((size_t)k1GroupCount * hs, 0);
         std::vector<uint8_t> legHandles[kMaxExtraLegs]{
+            std::vector<uint8_t>((size_t)groupCount * hs, 0),
             std::vector<uint8_t>((size_t)groupCount * hs, 0),
             std::vector<uint8_t>((size_t)groupCount * hs, 0),
             std::vector<uint8_t>((size_t)groupCount * hs, 0),
@@ -4636,6 +4704,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
         const bool transportReady =
             k2Four
                 ? (g_k2sunAPipeline != VK_NULL_HANDLE &&
+                   g_k2WaterPipeline != VK_NULL_HANDLE &&
                    g_k2sunBPipeline != VK_NULL_HANDLE &&
                    g_k2locNeePipeline != VK_NULL_HANDLE &&
                    g_k2locGlossyPipeline != VK_NULL_HANDLE &&
@@ -4766,6 +4835,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
         {
             writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2SUN);
             if(g_k2sunAPipeline == VK_NULL_HANDLE ||
+               g_k2WaterPipeline == VK_NULL_HANDLE ||
                g_k2sunBPipeline == VK_NULL_HANDLE ||
                g_k2locNeePipeline == VK_NULL_HANDLE ||
                g_k2locGlossyPipeline == VK_NULL_HANDLE ||
@@ -4774,7 +4844,92 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                 return false;
             }
             createK2DirectImage(width, height);
+            ensureK2iCompactResources(width, height);
 
+            auto traceIndirect = getCmdTraceRaysIndirect();
+            const bool useMatResolveCompute =
+                traceRaysIndirectSupported() &&
+                traceIndirect != nullptr &&
+                g_k2MatResolvePipeline != VK_NULL_HANDLE &&
+                g_k2WaterPipeline != VK_NULL_HANDLE &&
+                s_k2iCompactPipelineLayout != VK_NULL_HANDLE &&
+                g_k2iCompactBuffer != VK_NULL_HANDLE &&
+                g_k2iCompactBufferAddress != 0u &&
+                g_k2DirectView != VK_NULL_HANDLE &&
+                g_matReuseBuffer != VK_NULL_HANDLE &&
+                matReuseLegsEnabled() &&
+                !matReuseAssertEnabled() &&
+                slots == 1u &&
+                g_cameraUboHost.perfSerAb[3] != 0u;
+
+            if(useMatResolveCompute)
+            {
+                const CompactSlotHeaderHost waterHdr{ 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u };
+                VkMemoryBarrier preWaterUpdate{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                preWaterUpdate.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                preWaterUpdate.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0u, 1u, &preWaterUpdate, 0u, nullptr, 0u, nullptr);
+
+                vkCmdUpdateBuffer(
+                    cmd, g_k2iCompactBuffer, 0ull, sizeof(CompactSlotHeaderHost), &waterHdr);
+
+                VkMemoryBarrier xferToMatRes{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                xferToMatRes.srcAccessMask =
+                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                xferToMatRes.dstAccessMask =
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0u, 1u, &xferToMatRes, 0u, nullptr, 0u, nullptr);
+
+                {
+                    ScopedVkDebugLabel matResLabel(cmd, "K2-MatResolve");
+                    vkCmdBindPipeline(
+                        cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_k2MatResolvePipeline);
+                    vkCmdBindDescriptorSets(
+                        cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        s_k2iCompactPipelineLayout, 0u, 1u,
+                        &g_rayTracingDescriptorSet, 0u, nullptr);
+                    vkCmdDispatch(
+                        cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
+                }
+
+                VkMemoryBarrier matResToWater{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                matResToWater.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                matResToWater.dstAccessMask =
+                    VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                    VK_ACCESS_SHADER_READ_BIT |
+                    VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                    0u, 1u, &matResToWater, 0u, nullptr, 0u, nullptr);
+
+                {
+                    ScopedVkDebugLabel waterLabel(cmd, "K2-Water");
+                    vkCmdBindPipeline(
+                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, g_k2WaterPipeline);
+                    vkCmdBindDescriptorSets(
+                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                        g_rayTracingPipelineLayout, 0u, 1u,
+                        &g_rayTracingDescriptorSet, 0u, nullptr);
+                    rtCheckpoint(cmd, "k1k2:trace-k2suna");
+                    traceIndirect(
+                        cmd, &g_k2WaterRaygenRegion, &g_k2WaterMissRegion,
+                        &g_k2WaterHitRegion, &g_k2WaterCallableRegion,
+                        g_k2iCompactBufferAddress);
+                }
+            }
+            else
             {
                 ScopedVkDebugLabel sunALabel(cmd, "K2-SunA");
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
@@ -4790,7 +4945,6 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
             rtCheckpoint(cmd, "k1k2:post-k2suna");
             if(logTrace) RTLog("[K1/K2] post trace-k2suna");
 
-            ensureK2iCompactResources(width, height);
             const uint32_t giBounces =
                 g_perfGiBounces.load(std::memory_order_relaxed);
             if(giBounces > 0u &&
@@ -4808,7 +4962,6 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                 sharcUpdateEnabled() &&
                 (g_sharcUpdatePipeline != VK_NULL_HANDLE);
 
-            auto traceIndirect = getCmdTraceRaysIndirect();
             const bool useMegaCompact =
                 traceRaysIndirectSupported() &&
                 traceIndirect != nullptr &&
@@ -4869,6 +5022,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                 vkCmdPipelineBarrier(
                     cmd,
                     VK_PIPELINE_STAGE_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0u, 1u, &xferToComp, 0u, nullptr, 0u, nullptr);

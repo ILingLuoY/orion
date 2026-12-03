@@ -623,6 +623,8 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(J
         clearOrionLodState();
 
         g_dirtySectionKeys.clear();
+        g_dirtyDynamicClassKeys.clear();
+        g_thirdPersonImmediateRebuild.store(false, std::memory_order_release);
 
         g_lastLocalPlayerASUpdateFrame = UINT64_MAX;
         g_localPlayerASUpdatePending = false;
@@ -631,6 +633,8 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(J
 
         g_forceSectionASReset =
             true;
+
+        g_worldResetPendingDescriptorSync.store(true, std::memory_order_release);
 
         markWorldGeometryDirty();
     }
@@ -2757,17 +2761,23 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slCreateSwapchain(
         effectiveCreateInfo =
             &hdrCreateInfo;
 
-        fprintf(
-            stderr,
+        // 2026-11-28 步骤0：同步落 rt_debug.log（stderr 只进控制台）。
+        char hdrSwapLog[160] = {};
+
+        std::snprintf(
+            hdrSwapLog,
+            sizeof(hdrSwapLog),
             "[HDR-2.3 SWAPCHAIN]"
             " force A2B10G10R10 + HDR10_ST2084"
-            " was=%d/%d\n",
-
+            " was=%d/%d",
             static_cast<int>(createInfo->imageFormat),
-            static_cast<int>(createInfo->imageColorSpace)
-        );
+            static_cast<int>(createInfo->imageColorSpace));
+
+        fprintf(stderr, "%s\n", hdrSwapLog);
 
         fflush(stderr);
+
+        RTLogFlushed(hdrSwapLog);
     }
 
 
@@ -3215,6 +3225,51 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
         !fgShapeChangeHold &&
         fgMultiplierRequested >= 2;
 
+    // =====================================================
+    // 2026-11-28 诊断（只读，不改变行为）：帧生成倍率变更为什么没有下发。
+    // 背景：日志里 requested=3x 之后没有任何 [FG-4.3 ENABLE]，而同期
+    // [FG GATE] all=true 多次出现；getState 失败分支原本完全静默。
+    // 这里把所有参与判定的量打成一个位掩码，只在组合变化时输出一行。
+    // 定位完成后整块删除即可，不影响功能。
+    // =====================================================
+    {
+        static int fgDiagLastKey = -1;
+
+        const int fgDiagKey =
+            (fgDesiredOn ? 1 : 0) |
+            (fg43Enabled ? 2 : 0) |
+            (g_dlssGReady ? 4 : 0) |
+            (g_currentSLFrameValid ? 8 : 0) |
+            ((g_currentSLFrameToken != nullptr) ? 16 : 0) |
+            ((g_fgHudlessFrameIndex == g_currentSLFrameIndex) ? 32 : 0) |
+            ((g_fgUIAlphaFrameIndex == g_currentSLFrameIndex) ? 64 : 0) |
+            (g_fgFullscreenMenuOpen.load() ? 128 : 0) |
+            (fgShapeChangeHold ? 256 : 0) |
+            ((fg43AppliedMultiplier == fgMultiplierRequested) ? 512 : 0);
+
+        if(fgDiagKey != fgDiagLastKey)
+        {
+            fgDiagLastKey = fgDiagKey;
+
+            std::ostringstream fgDiagLog;
+            fgDiagLog
+                << "[FG DIAG] key=" << fgDiagKey
+                << " desired=" << (fgDesiredOn ? 1 : 0)
+                << " enabled=" << (fg43Enabled ? 1 : 0)
+                << " menu=" << (g_fgFullscreenMenuOpen.load() ? 1 : 0)
+                << " shapeHold=" << (fgShapeChangeHold ? 1 : 0)
+                << " mult=" << fgMultiplierRequested
+                << " appliedMult=" << fg43AppliedMultiplier
+                << " genMaxSeen=" << g_fgGeneratedMaxSeen.load()
+                << " hudless=" << ((g_fgHudlessFrameIndex == g_currentSLFrameIndex) ? 1 : 0)
+                << " ui=" << ((g_fgUIAlphaFrameIndex == g_currentSLFrameIndex) ? 1 : 0)
+                << " hudlessIdx=" << g_fgHudlessFrameIndex
+                << " slIdx=" << g_currentSLFrameIndex;
+
+            RTLog(fgDiagLog.str());
+        }
+    }
+
     if(fgShapeChangeHold)
     {
         g_fgForceOffFrames.fetch_sub(1u);
@@ -3385,6 +3440,27 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
                 fg43AppliedGeneratedMax =
                     fgGeneratedMax;
             }
+        }
+        else
+        {
+            // 2026-11-28 诊断：这一支原本完全静默。gate 全通过却无法启用时
+            // 唯一可能就落在这里（getState 失败或 max<1），必须留下证据。
+            fprintf(
+                stderr,
+                "[FG-4.3 SKIP]"
+                " preStateResult=%d"
+                " maxGenerated=%u"
+                " desired=%d"
+                " menu=%d"
+                " shapeHold=%d\n",
+                static_cast<int>(preStateResult),
+                static_cast<unsigned int>(preState.numFramesToGenerateMax),
+                fgDesiredOn ? 1 : 0,
+                g_fgFullscreenMenuOpen.load() ? 1 : 0,
+                fgShapeChangeHold ? 1 : 0
+            );
+
+            fflush(stderr);
         }
     }
 

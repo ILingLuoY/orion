@@ -45,9 +45,8 @@ VARIANTS = {
     'rt_test_ser.rmiss.spv': ('rt_test.rmiss', ['-DRT_ENABLE_SER']),
     'rt_test_sharc_update.rgen.spv': ('rt_test.rgen', ['-DSHARC_UPDATE=1']),
     'rt_test_pomdeferred.rchit.spv': ('rt_test.rchit', ['-DPOM_DEFERRED_ONLY=1']),
-    # 2026-11-02：玻璃解析半侧的加回与 rt_test.rgen 的拆分必须同一个宏值。
-    'rr_sdr_post.comp.spv': ('rr_sdr_post.comp', ['-DRR_STABLE_GLASS_RADIANCE=1']),
-    'rr_hdr_encode.comp.spv': ('rr_hdr_encode.comp', ['-DRR_STABLE_GLASS_RADIANCE=1']),
+    # 2026-11-29 显示后处理重写：SDR + HDR10 共用 rr_display_post.comp（RCAS 融合）。
+    'rr_display_post.comp.spv': ('rr_display_post.comp', []),
     # 2026-11-08：与 _deploy_stale_spv.py 同口径 —— edge-aware 关闭（回到 11-02 纯 rate 掩码）。
     'sparse_active_mask.comp.spv': ('sparse_active_mask.comp', ['-DSPARSE_ORDERED_BAYER=0']),
 }

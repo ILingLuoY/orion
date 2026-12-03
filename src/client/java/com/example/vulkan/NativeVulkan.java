@@ -192,7 +192,7 @@ public final class NativeVulkan {
     public static native boolean setPerformanceMode(boolean enabled);
     public static native boolean uploadVoxyLodAtlas(byte[] pixels, int size, int mipLevels);
 
-    public static native void updateAtlas(long imageView, long sampler);
+    public static native void updateAtlas(long imageView, long sampler, int colorVkFormat);
     public static long pendingInstanceHandle = 0L;
 
     /**
@@ -358,35 +358,23 @@ public final class NativeVulkan {
 
     public static native boolean setSunVisualSettings(
             float diskLuminance,
-            float haloStrength,
             float angularDiameterDegrees
     );
 
-    public static native boolean setAtmosphereSettings(
-            float starIntensity,
-            float sunTintStrength,
-            boolean physicalSkyEnabled,
-            float scatterIntensity,
-            float ozoneStrength
+    public static native boolean setPhysicalAtmosphereSettings(
+            float rayleighScale,
+            float mieDensityScale,
+            float mieAnisotropy,
+            float ozoneScale,
+            float multiScatterScale,
+            float aerialPerspectiveScale,
+            float nightAirglowScale,
+            float rainSkyDimScale,
+            float starIntensity
     );
 
     public static native boolean setPowderStrength(
             float value
-    );
-
-    /**
-     * 2026-11-01 天空散射模型切换。
-     *
-     * @param model 0 = Bruneton 预计算 LUT（出厂），1 = Hillaire 结构
-     *              （逐像素 march + 解析多次散射，A 方案）
-     * @param scale Hillaire 分支的辐亮度标定倍率 0.05..8（1 = 出厂；两个模型的
-     *              量纲不完全一致，用它把 A 档对到 B 档）
-     */
-    public static native boolean setSkyModelSettings(
-            int model,
-            float scale,
-            float nightSkyAmbientScale,
-            float rainSkyDimScale
     );
 
     /**
@@ -484,6 +472,10 @@ public final class NativeVulkan {
     );
 
     public static native int getCloudTemporalMode();
+
+    public static native boolean setCloudClusterBreakup(float value);
+
+    public static native boolean setCloudOnlineResidual(float value);
 
 
     /** GI 循环俄罗斯轮盘：1 = 开（出厂，省 −7.8ms 整帧）/ 0 = 旧档。 */
@@ -776,13 +768,41 @@ public final class NativeVulkan {
     public static native boolean setWindParams(float[] params);
 
     /**
-     * 2026-10-03 后处理（新「后处理」设置页）：色彩映射模式（0=Uchimura/GT
-     * 1=AgX 2=PBR中性 3=ACES 4=Uncharted2 5=Reinhard 6=ACES 2.0）+ 自动曝光参与度 +
-     * 对比 + 饱和 + gamma。见 RTXSettingsConfig.PostProcessingSettings。
-     * 2026-10-23：values[8] = 泛光强度，values[9..11] = 调色调 R/G/B 增益（1 = 恒等）；
-     * 长度不足的旧数组按"该 lane 保持默认"处理，两侧可以各自独立部署。
+     * 2026-11-29 显示后处理重写：16 个 lane，**只放后处理旋钮**（TLAS 剔除 / 镜像弹射
+     * 走 {@link #setRayTracingCullParams}）。顺序与 C++ Memory.cpp 的 lane 表逐项对应：
+     * <pre>
+     *  0 tonemapMode(0..6)  1 自动曝光强度  2 对比度  3 饱和度  4 gamma
+     *  5 泛光强度           6..8 RGB 增益   9 锐化强度
+     * 10 白平衡色温 K       11 白平衡色调   12 HDR 参考白 nits  13 HDR 峰值 nits
+     * 14 色域压缩           15 抖动倍率
+     * </pre>
+     * 缺省 lane = 出厂零影响。所有旋钮最终汇入 PostDisplayUbo（rr_display_post.comp）。
      */
     public static native boolean setPostProcessingParams(float[] params);
+
+    /** Quick and fine-grade contrast: 0 legacy affine, 1 highlight-preserving S. */
+    public static native boolean setPostContrastCurve(int mode);
+
+    // Session-only, deliberately absent from RTXSettingsConfig / JSON persistence.
+    private static volatile int colorDiagnosticMode;
+    private static native boolean setColorDiagnosticModeNative(int mode);
+
+    public static int getColorDiagnosticMode() {
+        return colorDiagnosticMode;
+    }
+
+    public static boolean setColorDiagnosticMode(int mode) {
+        if (mode < 0 || mode > 2 || !isLoaded()
+                || !setColorDiagnosticModeNative(mode)) {
+            return false;
+        }
+        colorDiagnosticMode = mode;
+        return true;
+    }
+
+    /** 光追侧剔除参数：镜像弹射次数（1..8）/ TLAS 剔除距离（0..512）/ 视锥余量（0..256）。 */
+    public static native boolean setRayTracingCullParams(
+        int mirrorBounceCount, int tlasCullDistance, int tlasFrustumCullMargin);
 
     /**
      * 2026-10-26 **色彩分级**（设置页「色彩映射与调色」）24 个 lane，顺序与
@@ -791,7 +811,7 @@ public final class NativeVulkan {
      * Gain RGB / 阴影色相+强度 / 高光色相+强度 / 自然饱和度 / 褪色 /
      * 暗角强度+半径 / 色相旋转 / 绿品红。
      *
-     * <p>作用点是 rr_sdr_post.comp 里 tonemap + gamma + 饱和度**之后**的显示域；
+     * <p>作用点是 rr_display_post.comp 的分级空间（tonemap → pow(1/gamma) → 显示域 S 曲线 → 饱和度之后）；
      * 全部中性值时着色器整块跳过 ⇒ 没调过的人画面逐位不变。</p>
      *
      * <p>走独立入口而不是塞进 {@code setPostProcessingParams}：那个数组已经到
@@ -1044,6 +1064,9 @@ public final class NativeVulkan {
             double camX, double camY, double camZ, int vanillaRenderDistanceChunks
     );
 
+    /** 设置内置远景 LOD 的 DH 水平细节分级 (0=LOWEST..4=EXTREME)。 */
+    public static native void setOrionLodQuality(int quality);
+
     /** 提交 16x16 真实区块柱状表面摘要（4096 bytes，高优先级实机探索数据）。 */
     public static native void submitOrionLodRealChunk(
             int chunkX, int chunkZ, byte[] columnData
@@ -1056,6 +1079,18 @@ public final class NativeVulkan {
 
     /** 切换世界或关闭时清空内置远景 LOD。 */
     public static native void clearOrionLod();
+
+    /** Phase 1: 提交 8B OrionLodQuad 列（含多个垂直 32x32x32 slice）到 5 分区 SSBO 池。 */
+    public static native void submitOrionLodColumnQuads(
+            int lodLevel, int colX, int colZ,
+            int[] sliceTys, int[] opaqueCounts, int[] waterCounts,
+            byte[] quadBytes
+    );
+
+    /** Phase 1: 更新 128x128 逐区块原版视距占用掩码（1=原版已加载，0=未加载）。 */
+    public static native void updateOrionLodChunkMask(
+            int centerChunkX, int centerChunkZ, byte[] mask128x128
+    );
 
     /** One 4-state record per CUTOUT triangle; unknown records keep Any-Hit. */
     public static native void uploadCutoutOmmSection(
@@ -1599,6 +1634,13 @@ public final class NativeVulkan {
     public static native void setHDREnabledNative(boolean enabled);
     public static native void setHDRSurfaceSupportedNative(boolean supported);
 
+    /**
+     * 2026-11-28 步骤0（HDR 可观测性）：读 C++ 侧 HDR 状态位域，供设置页实时显示。
+     * bit0 = 系统 HDR 查询有效；bit1 = 显示器支持 HDR；bit2 = Windows 系统 HDR 开；
+     * bit3 = surface 支持 HDR10_ST2084；bit4 = mod 开关已生效；bit5 = 正在输出 PQ。
+     */
+    public static native int queryHDRStatusNative();
+
     public static volatile boolean hdrSwapchainDirty = false;
 
     public static native void setAutoExposureEnabledNative(boolean enabled);
@@ -1923,35 +1965,30 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getSunVisualSettings();
         if(!setSunVisualSettings(
                 sunVisuals.diskLuminance(),
-                sunVisuals.haloStrength(),
                 sunVisuals.angularDiameterDegrees()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore sun visual settings");
         }
 
-        RTXSettingsConfig.AtmosphereSettings atmosphere =
-                RTXSettingsConfig.getAtmosphereSettings();
-        if(!setAtmosphereSettings(
-                atmosphere.starIntensity(),
-                atmosphere.sunTintStrength(),
-                atmosphere.physicalSkyEnabled(),
-                atmosphere.scatterIntensity(),
-                atmosphere.ozoneStrength()
+        RTXSettingsConfig.PhysicalAtmosphereSettings atmo =
+                RTXSettingsConfig.getPhysicalAtmosphereSettings();
+        if(!setPhysicalAtmosphereSettings(
+                atmo.rayleighScale(),
+                atmo.mieDensityScale(),
+                atmo.mieAnisotropy(),
+                atmo.ozoneScale(),
+                atmo.multiScatterScale(),
+                atmo.aerialPerspectiveScale(),
+                atmo.nightAirglowScale(),
+                atmo.rainSkyDimScale(),
+                atmo.starIntensity()
         )) {
-            System.err.println("[RTX CONFIG] Failed to restore atmosphere settings");
+            System.err.println("[RTX CONFIG] Failed to restore physical atmosphere settings");
         }
         if(!setPowderStrength(
                 RTXSettingsConfig.getPowderStrength()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore powder strength");
-        }
-        if(!setSkyModelSettings(
-                RTXSettingsConfig.getSkyModel(),
-                RTXSettingsConfig.getSkyModelScale(),
-                RTXSettingsConfig.getNightSkyAmbientScale(),
-                RTXSettingsConfig.getRainSkyDimScale()
-        )) {
-            System.err.println("[RTX CONFIG] Failed to restore sky model settings");
         }
         if(!setMoonSettings(
                 RTXSettingsConfig.getMoonLightFloor(),
@@ -2069,6 +2106,16 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud temporal mode");
         }
+        if(!setCloudClusterBreakup(
+                RTXSettingsConfig.getCloudClusterBreakup()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud cluster breakup");
+        }
+        if(!setCloudOnlineResidual(
+                RTXSettingsConfig.getCloudOnlineResidual()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud online residual");
+        }
         if(!setCloudFarStepDensity(
                 RTXSettingsConfig.getCloudFarStepDensity()
         )) {
@@ -2158,20 +2205,35 @@ public final class NativeVulkan {
                 restoredTlasCull = 0;
             }
         }
+        // 2026-11-29：lane 表见 setPostProcessingParams 注释（16 lane，纯后处理）。
         if(!setPostProcessingParams(new float[] {
                 RTXSettingsConfig.getPostProcessingSettings().tonemapMode(),
                 RTXSettingsConfig.getPostProcessingSettings().exposureStrength(),
                 RTXSettingsConfig.getPostProcessingSettings().contrast(),
                 RTXSettingsConfig.getPostProcessingSettings().saturation(),
                 RTXSettingsConfig.getPostProcessingSettings().gamma(),
-                RTXSettingsConfig.getPostProcessingSettings().mirrorBounceCount(),
-                restoredTlasCull,
-                RTXSettingsConfig.getPostProcessingSettings().tlasFrustumCullMargin(),
                 RTXSettingsConfig.getPostBloomStrength(),
                 RTXSettingsConfig.getPostGainR(),
                 RTXSettingsConfig.getPostGainG(),
-                RTXSettingsConfig.getPostGainB() })) {
+                RTXSettingsConfig.getPostGainB(),
+                RTXSettingsConfig.getPostSharpenStrength(),
+                RTXSettingsConfig.getColorManageKelvin(),
+                RTXSettingsConfig.getColorManageTint(),
+                RTXSettingsConfig.getHdrReferenceWhiteNits(),
+                RTXSettingsConfig.getHdrPeakNits(),
+                RTXSettingsConfig.getGamutCompress(),
+                RTXSettingsConfig.getPostDitherScale() })) {
             System.err.println("[RTX CONFIG] Failed to restore post processing params");
+        }
+        if(!setPostContrastCurve(RTXSettingsConfig.getPostContrastCurve())) {
+            System.err.println("[RTX CONFIG] Failed to restore contrast curve");
+        }
+        // 光追侧剔除参数与后处理分离。
+        if(!setRayTracingCullParams(
+                RTXSettingsConfig.getPostProcessingSettings().mirrorBounceCount(),
+                restoredTlasCull,
+                RTXSettingsConfig.getPostProcessingSettings().tlasFrustumCullMargin())) {
+            System.err.println("[RTX CONFIG] Failed to restore ray tracing cull params");
         }
         if(!setColorGradeParams(
                 RTXSettingsConfig.getColorGradeSettings().toParamArray())) {

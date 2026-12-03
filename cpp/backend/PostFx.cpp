@@ -663,248 +663,376 @@ void ensureSdrAces2Lut3DResources()
 }
 } // namespace
 
-void createSDRPostPipeline()
+// ============================================================================
+// 显示后处理管线（2026-11-29 重写）
+//
+// 一条 rr_display_post.comp 管线同时服务 SDR 与 HDR10：
+//   · 描述符集：0 rrSceneImage(读) / 1 AeState / 2 预留 / 3 ACES2 3D LUT /
+//               4 rrPostWriteImage(写) / 5 PostDisplayUbo
+//   · push constant 16 B：tonemapMode / outputEncoding / sharpness / flags
+//   · 数值旋钮全部在 PostDisplayUbo（持久映射，逐帧覆写）。
+// 曝光 EV 不走这里 —— 它在 AeState.exposureEV（rr_ae_adapt.comp 写入）。
+// ============================================================================
+
+// Color batch 0: measurements only. No curve, sky, material, or AE formula changes.
+namespace
+{
+constexpr uint32_t COLOR_DIAGNOSTIC_BINS = 256u;
+struct ColorDiagnosticData
+{
+    uint32_t sceneBins[COLOR_DIAGNOSTIC_BINS];
+    uint32_t exposedBins[COLOR_DIAGNOSTIC_BINS];
+    uint32_t validSamples;
+    uint32_t invalidSamples;
+    uint32_t nearWhiteSamples;
+    uint32_t outOfRangeSamples;
+    uint32_t totalExposureEVBits;
+};
+static_assert(sizeof(ColorDiagnosticData) == 2068u, "Match ColorProbe GLSL std430");
+VkBuffer s_colorProbeBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_colorProbeMemory = VK_NULL_HANDLE;
+VkBuffer s_colorReadbackBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_colorReadbackMemory = VK_NULL_HANDLE;
+void* s_colorReadbackMapped = nullptr;
+VkEvent s_colorReadbackReady = VK_NULL_HANDLE;
+bool s_colorReadbackPending = false;
+std::chrono::steady_clock::time_point s_colorNextCapture{};
+PostDisplayUbo s_colorCapturedPost{};
+int s_colorCapturedMode = 0;
+int s_colorCapturedTonemap = 0;
+int s_colorCapturedAtlasFormat = 0;
+uint32_t s_colorCapturedWidth = 0u;
+uint32_t s_colorCapturedHeight = 0u;
+bool s_colorCapturedHdr = false;
+
+void createColorDiagnosticResources()
+{
+    if(s_colorProbeBuffer != VK_NULL_HANDLE) return;
+    createBuffer(g_device, g_physicalDevice, sizeof(ColorDiagnosticData),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, s_colorProbeBuffer, s_colorProbeMemory);
+    createBuffer(g_device, g_physicalDevice, sizeof(ColorDiagnosticData),
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        s_colorReadbackBuffer, s_colorReadbackMemory);
+    check(vkMapMemory(g_device, s_colorReadbackMemory, 0, sizeof(ColorDiagnosticData),
+        0, &s_colorReadbackMapped), "map color diagnostic readback failed");
+    VkEventCreateInfo info{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    check(vkCreateEvent(g_device, &info, nullptr, &s_colorReadbackReady),
+        "create color diagnostic event failed");
+}
+
+float colorDiagnosticPercentile(const uint32_t* bins, uint32_t total, float fraction)
+{
+    if(total == 0u) return 0.0f;
+    const uint32_t target = std::max(1u, static_cast<uint32_t>(std::ceil(total * fraction)));
+    uint32_t cumulative = 0u;
+    for(uint32_t i = 0u; i < COLOR_DIAGNOSTIC_BINS; ++i)
+    {
+        cumulative += bins[i];
+        if(cumulative >= target)
+            return std::exp2(-16.0f + (float(i) + 0.5f) * (32.0f / 256.0f));
+    }
+    return std::exp2(16.0f);
+}
+}
+
+bool colorNeutralDiagnosticActive()
+{
+    return g_colorDiagnosticMode.load() == 2;
+}
+
+bool beginColorDiagnosticCapture(VkCommandBuffer cmd, const PostDisplayUbo& post, bool hdr)
+{
+    // Poll without waiting. GPU event + TRANSFER->HOST barrier guard the mapped read.
+    // Never inspect a buffer the GPU is still writing; at most one capture in flight.
+    if(s_colorReadbackPending && vkGetEventStatus(g_device, s_colorReadbackReady) == VK_EVENT_SET)
+    {
+        ColorDiagnosticData data{};
+        std::memcpy(&data, s_colorReadbackMapped, sizeof(data));
+        float totalEV = 0.0f;
+        std::memcpy(&totalEV, &data.totalExposureEVBits, sizeof(totalEV));
+        const float percent = data.validSamples > 0u ? 100.0f / float(data.validSamples) : 0.0f;
+        std::ostringstream log;
+        log << std::setprecision(6) << "[COLOR STATS] mode=" << s_colorCapturedMode
+            << " encoding=" << (s_colorCapturedHdr ? "PQ_2020" : "SDR_gamma")
+            << " tonemap=" << s_colorCapturedTonemap
+            << " atlasVkFormat=" << s_colorCapturedAtlasFormat
+            << " size=" << s_colorCapturedWidth << "x" << s_colorCapturedHeight
+            << " step=8 log2Range=[-16,16] samples=" << data.validSamples
+            << " invalid=" << data.invalidSamples << " totalAppliedEV=" << totalEV;
+        auto appendPercentiles = [&](const char* name, const uint32_t* bins)
+        {
+            log << " " << name << "[p10,p50,p90,p99]=["
+                << colorDiagnosticPercentile(bins, data.validSamples, 0.10f) << ","
+                << colorDiagnosticPercentile(bins, data.validSamples, 0.50f) << ","
+                << colorDiagnosticPercentile(bins, data.validSamples, 0.90f) << ","
+                << colorDiagnosticPercentile(bins, data.validSamples, 0.99f) << "]";
+        };
+        appendPercentiles("sceneY", data.sceneBins);
+        appendPercentiles("preTonemapY", data.exposedBins);
+        log << " finalAnyChannelGE0999Pct=" << float(data.nearWhiteSamples) * percent
+            << " preStoreOutOfRangePct=" << float(data.outOfRangeSamples) * percent
+            << " contrast=" << s_colorCapturedPost.contrast
+            << " contrastCurve=" << s_colorCapturedPost.contrastCurve
+            << " sat=" << s_colorCapturedPost.saturation
+            << " gamma=" << s_colorCapturedPost.displayGamma
+            << " wbColumns=[";
+        for(int i = 0; i < 3; ++i) log << (i ? "," : "") << s_colorCapturedPost.wbColumn0[i];
+        log << ";";
+        for(int i = 0; i < 3; ++i) log << (i ? "," : "") << s_colorCapturedPost.wbColumn1[i];
+        log << ";";
+        for(int i = 0; i < 3; ++i) log << (i ? "," : "") << s_colorCapturedPost.wbColumn2[i];
+        log << "] sceneStage=display_input_post_bloom quantiles=bin_centers";
+        RTLog(log.str());
+        s_colorReadbackPending = false;
+    }
+    const int mode = g_colorDiagnosticMode.load();
+    if(mode == 0 || s_colorProbeBuffer == VK_NULL_HANDLE || s_colorReadbackPending)
+        return false;
+    const auto now = std::chrono::steady_clock::now();
+    if(now < s_colorNextCapture) return false;
+    s_colorNextCapture = now + std::chrono::seconds(1);
+    s_colorCapturedPost = post;
+    s_colorCapturedMode = mode;
+    s_colorCapturedTonemap = g_postTonemapMode.load();
+    s_colorCapturedAtlasFormat = g_atlasColorVkFormat.load();
+    s_colorCapturedWidth = g_dlssOutputWidth;
+    s_colorCapturedHeight = g_dlssOutputHeight;
+    s_colorCapturedHdr = hdr;
+
+    // Reset on the host only after the previous signal was observed and consumed.
+    // A queued reset would let the next CPU poll mistake the OLD signal for readiness.
+    check(vkResetEvent(g_device, s_colorReadbackReady), "reset color diagnostic event failed");
+    VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    before.srcQueueFamilyIndex = before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before.buffer = s_colorProbeBuffer;
+    before.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &before, 0, nullptr);
+    vkCmdFillBuffer(cmd, s_colorProbeBuffer, 0, sizeof(ColorDiagnosticData), 0u);
+    VkBufferMemoryBarrier ready = before;
+    ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 0, nullptr, 1, &ready, 0, nullptr);
+    return true;
+}
+
+void endColorDiagnosticCapture(VkCommandBuffer cmd)
+{
+    VkBufferMemoryBarrier produced{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    produced.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    produced.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    produced.srcQueueFamilyIndex = produced.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    produced.buffer = s_colorProbeBuffer;
+    produced.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 1, &produced, 0, nullptr);
+    VkBufferCopy copy{0, 0, sizeof(ColorDiagnosticData)};
+    vkCmdCopyBuffer(cmd, s_colorProbeBuffer, s_colorReadbackBuffer, 1u, &copy);
+    VkBufferMemoryBarrier host = produced;
+    host.buffer = s_colorReadbackBuffer;
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &host, 0, nullptr);
+    vkCmdSetEvent(cmd, s_colorReadbackReady, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    s_colorReadbackPending = true;
+}
+
+void destroyColorDiagnosticResources()
+{
+    if(s_colorReadbackMapped) vkUnmapMemory(g_device, s_colorReadbackMemory);
+    if(s_colorReadbackReady) vkDestroyEvent(g_device, s_colorReadbackReady, nullptr);
+    if(s_colorReadbackBuffer) vkDestroyBuffer(g_device, s_colorReadbackBuffer, nullptr);
+    if(s_colorReadbackMemory) vkFreeMemory(g_device, s_colorReadbackMemory, nullptr);
+    if(s_colorProbeBuffer) vkDestroyBuffer(g_device, s_colorProbeBuffer, nullptr);
+    if(s_colorProbeMemory) vkFreeMemory(g_device, s_colorProbeMemory, nullptr);
+    s_colorReadbackMapped = nullptr;
+    s_colorReadbackReady = VK_NULL_HANDLE;
+    s_colorReadbackBuffer = s_colorProbeBuffer = VK_NULL_HANDLE;
+    s_colorReadbackMemory = s_colorProbeMemory = VK_NULL_HANDLE;
+    s_colorReadbackPending = false;
+    s_colorNextCapture = {};
+}
+
+PostDisplayUbo snapshotPostDisplayUbo()
+{
+    PostDisplayUbo u{};
+    u.contrastCurve = static_cast<float>(g_postContrastCurve.load());
+    if(colorNeutralDiagnosticActive())
+    {
+        // A temporary render-time bypass, NOT writes to the settings atomics/JSON.
+        // Preserve selected curve, AE, lighting, and actual HDR display capabilities.
+        u.gainR = u.gainG = u.gainB = 1.0f;
+        u.wbColumn0[0] = u.wbColumn1[1] = u.wbColumn2[2] = 1.0f;
+        u.contrast = u.saturation = 1.0f;
+        u.displayGamma = 2.2f;
+        u.hdrReferenceWhiteNits = g_hdrReferenceWhiteNits.load();
+        u.hdrPeakNits = g_hdrPeakNits.load();
+        u.whitePoint = u.gradeContrast = 1.0f;
+        u.gradePivot = 0.18f;
+        u.gradeGammaR = u.gradeGammaG = u.gradeGammaB = 1.0f;
+        u.gradeGainR = u.gradeGainG = u.gradeGainB = 1.0f;
+        u.vignetteRadius = 1.0f;
+        return u;
+    }
+    u.manualEV = g_cgExposureEV.load();
+    u.gainR = g_postGainR.load();
+    u.gainG = g_postGainG.load();
+    u.gainB = g_postGainB.load();
+
+    // 白平衡矩阵按当前色温 / 色调现算（约 100 flop）；6500 K / tint 0 时严格单位阵。
+    float wb[9];
+    computeWhiteBalanceMatrix(g_colorManageKelvin.load(), g_colorManageTint.load(), wb);
+    for(int col = 0; col < 3; ++col)
+    {
+        u.wbColumn0[col] = wb[col];
+        u.wbColumn1[col] = wb[3 + col];
+        u.wbColumn2[col] = wb[6 + col];
+    }
+
+    u.contrast = g_postContrast.load();
+    u.saturation = g_postSaturation.load();
+    u.displayGamma = g_postGamma.load();
+
+    u.hdrReferenceWhiteNits = g_hdrReferenceWhiteNits.load();
+    u.hdrPeakNits = g_hdrPeakNits.load();
+    u.gamutCompress = g_gamutCompress.load();
+    u.ditherScale = g_postDitherScale.load();
+
+    u.blackPoint = g_cgBlackPoint.load();
+    u.whitePoint = g_cgWhitePoint.load();
+    u.gradeContrast = g_cgContrast.load();
+    u.gradePivot = g_cgPivot.load();
+    u.liftR = g_cgLiftR.load();
+    u.liftG = g_cgLiftG.load();
+    u.liftB = g_cgLiftB.load();
+    u.gradeGammaR = g_cgGammaR.load();
+    u.gradeGammaG = g_cgGammaG.load();
+    u.gradeGammaB = g_cgGammaB.load();
+    u.gradeGainR = g_cgGainR.load();
+    u.gradeGainG = g_cgGainG.load();
+    u.gradeGainB = g_cgGainB.load();
+    u.shadowHue = g_cgShadowHue.load();
+    u.shadowStrength = g_cgShadowStrength.load();
+    u.highlightHue = g_cgHighlightHue.load();
+    u.highlightStrength = g_cgHighlightStrength.load();
+    u.vibrance = g_cgVibrance.load();
+    u.fade = g_cgFade.load();
+    u.vignette = g_cgVignette.load();
+    u.vignetteRadius = g_cgVignetteRadius.load();
+    u.hueRotate = g_cgHueRotate.load();
+    u.tintGreen = g_cgTintGreen.load();
+    return u;
+}
+
+PostDisplayUbo* acquirePostDisplayUboForWrite()
+{
+    return g_postDisplayUboMapped;
+}
+
+void createDisplayPostPipeline()
 {
     ensureSdrAces2Lut3DResources();
+    createColorDiagnosticResources();
 
-    VkDescriptorSetLayoutBinding bindings[4]{};
-
-    bindings[0].binding =
-        0;
-
-    bindings[0].descriptorType =
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-
-    bindings[0].descriptorCount =
-        1;
-
-    bindings[0].stageFlags =
-        VK_SHADER_STAGE_COMPUTE_BIT;
-
-
-    bindings[1].binding =
-        1;
-
-    bindings[1].descriptorType =
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-
-    bindings[1].descriptorCount =
-        1;
-
-    bindings[1].stageFlags =
-        VK_SHADER_STAGE_COMPUTE_BIT;
-
-
-    bindings[2].binding =
-        2;
-
-    bindings[2].descriptorType =
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-
-    bindings[2].descriptorCount =
-        1;
-
-    bindings[2].stageFlags =
-        VK_SHADER_STAGE_COMPUTE_BIT;
-
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
-    };
-
-    bindings[3].binding = 3;
-    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[3].descriptorCount = 1;
-    bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-    layoutInfo.bindingCount =
-        4;
-
-    layoutInfo.pBindings =
-        bindings;
-
-
-    check(
-        vkCreateDescriptorSetLayout(
+    // PostDisplayUbo：208 B，持久映射（逐帧覆写，不用 map/unmap）。
+    if(g_postDisplayUboBuffer == VK_NULL_HANDLE)
+    {
+        createBuffer(
             g_device,
-            &layoutInfo,
-            nullptr,
-            &g_sdrPostDescriptorSetLayout
-        ),
-        "create SDR post descriptor layout failed"
+            g_physicalDevice,
+            sizeof(PostDisplayUbo),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            g_postDisplayUboBuffer,
+            g_postDisplayUboMemory
+        );
+
+        void* mapped = nullptr;
+        check(
+            vkMapMemory(g_device, g_postDisplayUboMemory, 0, sizeof(PostDisplayUbo), 0, &mapped),
+            "map post display UBO failed"
+        );
+        g_postDisplayUboMapped = static_cast<PostDisplayUbo*>(mapped);
+        *g_postDisplayUboMapped = snapshotPostDisplayUbo();
+    }
+
+    VkDescriptorSetLayoutBinding bindings[7]{};
+    bindings[0] = { 0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[1] = { 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[2] = { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }; // 预留
+    bindings[3] = { 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[4] = { 4u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[5] = { 5u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[6] = { 6u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+
+    VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    layoutInfo.bindingCount = 7u;
+    layoutInfo.pBindings = bindings;
+    check(
+        vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr, &g_displayPostDescriptorSetLayout),
+        "create display post descriptor layout failed"
     );
 
+    VkDescriptorPoolSize poolSizes[4]{};
+    poolSizes[0] = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          2u };
+    poolSizes[1] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         2u };
+    poolSizes[2] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u };
+    poolSizes[3] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1u };
 
-
-    VkDescriptorPoolSize poolSizes[3]{};
-
-    poolSizes[0].type =
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-
-    poolSizes[0].descriptorCount =
-        1;
-
-
-    poolSizes[1].type =
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-
-    poolSizes[1].descriptorCount =
-        1;
-
-
-    poolSizes[2].type =
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-
-    poolSizes[2].descriptorCount =
-        2;
-
-
-    VkDescriptorPoolCreateInfo poolInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    };
-
-    poolInfo.maxSets =
-        1;
-
-    poolInfo.poolSizeCount =
-        3;
-
-    poolInfo.pPoolSizes =
-        poolSizes;
-
-
+    VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    poolInfo.maxSets = 1u;
+    poolInfo.poolSizeCount = 4u;
+    poolInfo.pPoolSizes = poolSizes;
     check(
-        vkCreateDescriptorPool(
-            g_device,
-            &poolInfo,
-            nullptr,
-            &g_sdrPostDescriptorPool
-        ),
-        "create SDR post descriptor pool failed"
+        vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &g_displayPostDescriptorPool),
+        "create display post descriptor pool failed"
     );
 
-
-    VkDescriptorSetAllocateInfo setInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
-    };
-
-    setInfo.descriptorPool =
-        g_sdrPostDescriptorPool;
-
-    setInfo.descriptorSetCount =
-        1;
-
-    setInfo.pSetLayouts =
-        &g_sdrPostDescriptorSetLayout;
-
-
+    VkDescriptorSetAllocateInfo setInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    setInfo.descriptorPool = g_displayPostDescriptorPool;
+    setInfo.descriptorSetCount = 1u;
+    setInfo.pSetLayouts = &g_displayPostDescriptorSetLayout;
     check(
-        vkAllocateDescriptorSets(
-            g_device,
-            &setInfo,
-            &g_sdrPostDescriptorSet
-        ),
-        "allocate SDR post descriptor set failed"
+        vkAllocateDescriptorSets(g_device, &setInfo, &g_displayPostDescriptorSet),
+        "allocate display post descriptor set failed"
     );
 
-
-
-    VkPipelineLayoutCreateInfo pipelineLayoutInfo{
-        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
-    };
-
-    pipelineLayoutInfo.setLayoutCount =
-        1;
-
-    pipelineLayoutInfo.pSetLayouts =
-        &g_sdrPostDescriptorSetLayout;
-
-    VkPushConstantRange postPushRange{};
-    postPushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    postPushRange.offset = 0u;
-    postPushRange.size = static_cast<uint32_t>(sizeof(PostProcessingPush));
+    VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0u, static_cast<uint32_t>(sizeof(PostDisplayPush)) };
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pipelineLayoutInfo.setLayoutCount = 1u;
+    pipelineLayoutInfo.pSetLayouts = &g_displayPostDescriptorSetLayout;
     pipelineLayoutInfo.pushConstantRangeCount = 1u;
-    pipelineLayoutInfo.pPushConstantRanges = &postPushRange;
-
+    pipelineLayoutInfo.pPushConstantRanges = &pushRange;
     check(
-        vkCreatePipelineLayout(
-            g_device,
-            &pipelineLayoutInfo,
-            nullptr,
-            &g_sdrPostPipelineLayout
-        ),
-        "create SDR post pipeline layout failed"
+        vkCreatePipelineLayout(g_device, &pipelineLayoutInfo, nullptr, &g_displayPostPipelineLayout),
+        "create display post pipeline layout failed"
     );
 
+    const std::vector<uint8_t> code = loadSpv("shaders/rr_display_post.comp.spv");
+    VkShaderModule shaderModule = createShaderModule(g_device, code);
 
+    VkPipelineShaderStageCreateInfo stage{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = shaderModule;
+    stage.pName = "main";
 
-    auto code =
-        loadSpv(
-            "shaders/rr_sdr_post.comp.spv"
-        );
+    VkComputePipelineCreateInfo pipelineInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    pipelineInfo.stage = stage;
+    pipelineInfo.layout = g_displayPostPipelineLayout;
 
+    const VkResult result = vkCreateComputePipelines(
+        g_device, getSharedPipelineCache(), 1u, &pipelineInfo, nullptr, &g_displayPostPipeline);
+    vkDestroyShaderModule(g_device, shaderModule, nullptr);
+    check(result, "create display post compute pipeline failed");
 
-    VkShaderModule shaderModule =
-        createShaderModule(
-            g_device,
-            code
-        );
-
-
-    VkPipelineShaderStageCreateInfo stage{
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-    };
-
-    stage.stage =
-        VK_SHADER_STAGE_COMPUTE_BIT;
-
-    stage.module =
-        shaderModule;
-
-    stage.pName =
-        "main";
-
-
-    VkComputePipelineCreateInfo pipelineInfo{
-        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
-    };
-
-    pipelineInfo.stage =
-        stage;
-
-    pipelineInfo.layout =
-        g_sdrPostPipelineLayout;
-
-
-    VkResult result =
-        vkCreateComputePipelines(
-            g_device,
-            getSharedPipelineCache(),
-            1,
-            &pipelineInfo,
-            nullptr,
-            &g_sdrPostPipeline
-        );
-
-
-    vkDestroyShaderModule(
-        g_device,
-        shaderModule,
-        nullptr
-    );
-
-
-    check(
-        result,
-        "create SDR post compute pipeline failed"
-    );
-
-
-    fprintf(
-        stderr,
-        "[RR-6.5.2] SDR post pipeline READY\n"
-    );
-
+    fprintf(stderr, "[POST] display pipeline READY (rr_display_post.comp, SDR + HDR10)\n");
     fflush(stderr);
 }
 
@@ -971,10 +1099,13 @@ void bakeAces2Lut3DIfNeeded(VkCommandBuffer cmd)
     fflush(stderr);
 }
 
-void updateSDRPostDescriptor()
+static VkDescriptorSet s_boundDisplayPostWriteSet = VK_NULL_HANDLE;
+static VkImageView s_boundDisplayPostWriteView = VK_NULL_HANDLE;
+
+void updateDisplayPostDescriptor()
 {
     if(
-        g_sdrPostDescriptorSet ==
+        g_displayPostDescriptorSet ==
             VK_NULL_HANDLE ||
 
         g_dlssOutputView ==
@@ -994,13 +1125,13 @@ void updateSDRPostDescriptor()
         VK_IMAGE_LAYOUT_GENERAL;
 
 
-    VkWriteDescriptorSet writes[3]{};
+    VkWriteDescriptorSet writes[6]{};
 
     writes[0].sType =
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 
     writes[0].dstSet =
-        g_sdrPostDescriptorSet;
+        g_displayPostDescriptorSet;
 
     writes[0].dstBinding =
         0;
@@ -1012,6 +1143,24 @@ void updateSDRPostDescriptor()
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 
     writes[0].pImageInfo =
+        &imageInfo;
+
+    writes[1].sType =
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+
+    writes[1].dstSet =
+        g_displayPostDescriptorSet;
+
+    writes[1].dstBinding =
+        4;
+
+    writes[1].descriptorCount =
+        1;
+
+    writes[1].descriptorType =
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+
+    writes[1].pImageInfo =
         &imageInfo;
 
 
@@ -1029,31 +1178,30 @@ void updateSDRPostDescriptor()
 
 
     uint32_t writeCount =
-        1;
+        2;
 
 
     if(g_aeStateBuffer != VK_NULL_HANDLE)
     {
-        writes[1].sType =
+        writes[writeCount].sType =
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 
-        writes[1].dstSet =
-            g_sdrPostDescriptorSet;
+        writes[writeCount].dstSet =
+            g_displayPostDescriptorSet;
 
-        writes[1].dstBinding =
+        writes[writeCount].dstBinding =
             1;
 
-        writes[1].descriptorCount =
+        writes[writeCount].descriptorCount =
             1;
 
-        writes[1].descriptorType =
+        writes[writeCount].descriptorType =
             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 
-        writes[1].pBufferInfo =
+        writes[writeCount].pBufferInfo =
             &stateInfo;
 
-        writeCount =
-            2;
+        ++writeCount;
     }
 
 
@@ -1066,7 +1214,7 @@ void updateSDRPostDescriptor()
        g_sdrAces2Lut3DSampler != VK_NULL_HANDLE)
     {
         writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[writeCount].dstSet = g_sdrPostDescriptorSet;
+        writes[writeCount].dstSet = g_displayPostDescriptorSet;
         writes[writeCount].dstBinding = 3;
         writes[writeCount].descriptorCount = 1;
         writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1075,9 +1223,28 @@ void updateSDRPostDescriptor()
     }
 
     writeStableRadianceDisplayBinding(
-        g_sdrPostDescriptorSet,
-        "sdrpost"
+        g_displayPostDescriptorSet,
+        "displaypost"
     );
+
+    // PostDisplayUbo（binding 5）。buffer 一旦存在就不会重建，所以这里写一次即可；
+    // 内容是逐帧覆写的映射内存。
+    // 注意：这个 Info 必须活到下面的 vkUpdateDescriptorSets，所以声明在 if 外面。
+    VkDescriptorBufferInfo postDisplayInfo{};
+    if(g_postDisplayUboBuffer != VK_NULL_HANDLE)
+    {
+        postDisplayInfo.buffer = g_postDisplayUboBuffer;
+        postDisplayInfo.offset = 0;
+        postDisplayInfo.range = sizeof(PostDisplayUbo);
+
+        writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[writeCount].dstSet = g_displayPostDescriptorSet;
+        writes[writeCount].dstBinding = 5;
+        writes[writeCount].descriptorCount = 1;
+        writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[writeCount].pBufferInfo = &postDisplayInfo;
+        ++writeCount;
+    }
 
 
     vkUpdateDescriptorSets(
@@ -1087,6 +1254,18 @@ void updateSDRPostDescriptor()
         0,
         nullptr
     );
+
+    VkDescriptorBufferInfo colorProbeInfo{ s_colorProbeBuffer, 0u, sizeof(ColorDiagnosticData) };
+    VkWriteDescriptorSet colorProbeWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    colorProbeWrite.dstSet = g_displayPostDescriptorSet;
+    colorProbeWrite.dstBinding = 6u;
+    colorProbeWrite.descriptorCount = 1u;
+    colorProbeWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    colorProbeWrite.pBufferInfo = &colorProbeInfo;
+    vkUpdateDescriptorSets(g_device, 1u, &colorProbeWrite, 0u, nullptr);
+
+    s_boundDisplayPostWriteSet = g_displayPostDescriptorSet;
+    s_boundDisplayPostWriteView = g_dlssOutputView;
 
 
 
@@ -1185,92 +1364,6 @@ void updateAeHistogramMeteringBindings()
     lastDepthView = g_dlssDepthView;
     lastCloudView = g_volumetricCloudResolvedView;
 }
-
-
-void createHDRPostPipeline()
-{
-    if(
-        g_sdrPostPipelineLayout ==
-            VK_NULL_HANDLE ||
-
-        g_hdrPostPipeline !=
-            VK_NULL_HANDLE
-    )
-    {
-        return;
-    }
-
-
-    auto code =
-        loadSpv(
-            "shaders/rr_hdr_encode.comp.spv"
-        );
-
-
-    VkShaderModule shaderModule =
-        createShaderModule(
-            g_device,
-            code
-        );
-
-
-    VkPipelineShaderStageCreateInfo stage{
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-    };
-
-    stage.stage =
-        VK_SHADER_STAGE_COMPUTE_BIT;
-
-    stage.module =
-        shaderModule;
-
-    stage.pName =
-        "main";
-
-
-    VkComputePipelineCreateInfo pipelineInfo{
-        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
-    };
-
-    pipelineInfo.stage =
-        stage;
-
-    pipelineInfo.layout =
-        g_sdrPostPipelineLayout;
-
-
-    VkResult result =
-        vkCreateComputePipelines(
-            g_device,
-            getSharedPipelineCache(),
-            1,
-            &pipelineInfo,
-            nullptr,
-            &g_hdrPostPipeline
-        );
-
-
-    vkDestroyShaderModule(
-        g_device,
-        shaderModule,
-        nullptr
-    );
-
-
-    check(
-        result,
-        "create HDR10 display compute pipeline failed"
-    );
-
-
-    fprintf(
-        stderr,
-        "[RR-6.6] HDR10 display pipeline READY\n"
-    );
-
-    fflush(stderr);
-}
-
 
 
 void createAeStateBuffers()
@@ -1946,7 +2039,7 @@ void createAutoExposurePipeline()
     );
 
 
-    updateSDRPostDescriptor();
+    updateDisplayPostDescriptor();
 
 
     fprintf(
@@ -1964,324 +2057,6 @@ void createAutoExposurePipeline()
 }
 
 
-void createHDREncodePipeline()
-{
-    VkDescriptorSetLayoutBinding bindings[3]{};
-
-    bindings[0].binding = 0;
-    bindings[0].descriptorType =
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[0].descriptorCount = 1;
-    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-    bindings[1].binding = 1;
-    bindings[1].descriptorType =
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    bindings[1].descriptorCount = 1;
-    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-    bindings[2].binding = 2;
-    bindings[2].descriptorType =
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[2].descriptorCount = 1;
-    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
-    };
-    layoutInfo.bindingCount = 3;
-    layoutInfo.pBindings = bindings;
-
-    check(
-        vkCreateDescriptorSetLayout(
-            g_device,
-            &layoutInfo,
-            nullptr,
-            &g_hdrEncodeDescriptorSetLayout
-        ),
-        "create HDR encode descriptor layout failed"
-    );
-
-    VkDescriptorPoolSize poolSizes[3]{};
-    poolSizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[0].descriptorCount = 1;
-    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    poolSizes[1].descriptorCount = 1;
-    poolSizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[2].descriptorCount = 1;
-
-    VkDescriptorPoolCreateInfo poolInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    };
-    poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 3;
-    poolInfo.pPoolSizes = poolSizes;
-
-    check(
-        vkCreateDescriptorPool(
-            g_device,
-            &poolInfo,
-            nullptr,
-            &g_hdrEncodeDescriptorPool
-        ),
-        "create HDR encode descriptor pool failed"
-    );
-
-    VkDescriptorSetAllocateInfo setInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
-    };
-    setInfo.descriptorPool = g_hdrEncodeDescriptorPool;
-    setInfo.descriptorSetCount = 1;
-    setInfo.pSetLayouts = &g_hdrEncodeDescriptorSetLayout;
-
-    check(
-        vkAllocateDescriptorSets(
-            g_device,
-            &setInfo,
-            &g_hdrEncodeDescriptorSet
-        ),
-        "allocate HDR encode descriptor set failed"
-    );
-
-    VkPipelineLayoutCreateInfo plInfo{
-        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
-    };
-    plInfo.setLayoutCount = 1;
-    plInfo.pSetLayouts = &g_hdrEncodeDescriptorSetLayout;
-
-    check(
-        vkCreatePipelineLayout(
-            g_device,
-            &plInfo,
-            nullptr,
-            &g_hdrEncodePipelineLayout
-        ),
-        "create HDR encode pipeline layout failed"
-    );
-
-    auto code = loadSpv("shaders/rr_hdr_encode.comp.spv");
-    VkShaderModule shaderModule =
-        createShaderModule(g_device, code);
-
-    VkPipelineShaderStageCreateInfo stage{
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-    };
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = shaderModule;
-    stage.pName = "main";
-
-    VkComputePipelineCreateInfo pipelineInfo{
-        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
-    };
-    pipelineInfo.stage = stage;
-    pipelineInfo.layout = g_hdrEncodePipelineLayout;
-
-    VkResult result =
-        vkCreateComputePipelines(
-            g_device,
-            getSharedPipelineCache(),
-            1,
-            &pipelineInfo,
-            nullptr,
-            &g_hdrEncodePipeline
-        );
-
-    vkDestroyShaderModule(g_device, shaderModule, nullptr);
-
-    check(
-        result,
-        "create HDR encode compute pipeline failed"
-    );
-
-    fprintf(stderr, "[HDR-2] HDR encode pipeline READY\n");
-    fflush(stderr);
-}
-void updateHDREncodeDescriptor()
-{
-    if(
-        g_hdrEncodeDescriptorSet == VK_NULL_HANDLE ||
-        g_dlssOutputView == VK_NULL_HANDLE ||
-        g_hdr10View == VK_NULL_HANDLE
-    )
-    {
-        return;
-    }
-
-    VkDescriptorImageInfo inputInfo{};
-    inputInfo.imageView = g_dlssOutputView;
-    inputInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    inputInfo.sampler = getLinearSampler();
-
-    VkDescriptorImageInfo outputInfo{};
-    outputInfo.imageView = g_hdr10View;
-    outputInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    VkWriteDescriptorSet writes[2]{};
-
-    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = g_hdrEncodeDescriptorSet;
-    writes[0].dstBinding = 0;
-    writes[0].descriptorCount = 1;
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[0].pImageInfo = &inputInfo;
-
-    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = g_hdrEncodeDescriptorSet;
-    writes[1].dstBinding = 1;
-    writes[1].descriptorCount = 1;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[1].pImageInfo = &outputInfo;
-
-    vkUpdateDescriptorSets(g_device, 2, writes, 0, nullptr);
-
-    writeStableRadianceDisplayBinding(
-        g_hdrEncodeDescriptorSet,
-        "hdrencode"
-    );
-}
-void createHDR10OutputImage(uint32_t width, uint32_t height)
-{
-    if(width == 0 || height == 0)
-    {
-        return;
-    }
-
-    if(
-        g_hdr10Image != VK_NULL_HANDLE &&
-        g_hdr10Width == width &&
-        g_hdr10Height == height
-    )
-    {
-        return;
-    }
-
-    check(
-        FGDeviceWaitIdle(g_device),
-        "wait device before HDR10 recreate failed"
-    );
-
-    if(g_hdr10View)
-    {
-        vkDestroyImageView(g_device, g_hdr10View, nullptr);
-        g_hdr10View = VK_NULL_HANDLE;
-    }
-    if(g_hdr10Image)
-    {
-        vkDestroyImage(g_device, g_hdr10Image, nullptr);
-        g_hdr10Image = VK_NULL_HANDLE;
-    }
-    if(g_hdr10Memory)
-    {
-        vkFreeMemory(g_device, g_hdr10Memory, nullptr);
-        g_hdr10Memory = VK_NULL_HANDLE;
-    }
-
-    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
-    ci.extent = { width, height, 1 };
-    ci.mipLevels = 1;
-    ci.arrayLayers = 1;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
-    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage =
-        VK_IMAGE_USAGE_STORAGE_BIT |
-        VK_IMAGE_USAGE_SAMPLED_BIT |
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    check(
-        vkCreateImage(g_device, &ci, nullptr, &g_hdr10Image),
-        "create HDR10 intermediate image failed"
-    );
-
-    VkMemoryRequirements mr{};
-    vkGetImageMemoryRequirements(g_device, g_hdr10Image, &mr);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = mr.size;
-    ai.memoryTypeIndex = findMemoryType(
-        g_physicalDevice,
-        mr.memoryTypeBits,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-    );
-    check(
-        vkAllocateMemory(g_device, &ai, nullptr, &g_hdr10Memory),
-        "allocate HDR10 intermediate memory failed"
-    );
-    check(
-        vkBindImageMemory(g_device, g_hdr10Image, g_hdr10Memory, 0),
-        "bind HDR10 intermediate memory failed"
-    );
-
-    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = g_hdr10Image;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
-    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    vi.subresourceRange.levelCount = 1;
-    vi.subresourceRange.layerCount = 1;
-    check(
-        vkCreateImageView(g_device, &vi, nullptr, &g_hdr10View),
-        "create HDR10 intermediate view failed"
-    );
-
-    g_hdr10Width = width;
-    g_hdr10Height = height;
-    g_hdr10Layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    updateHDREncodeDescriptor();
-
-    std::cerr
-        << "[HDR-2] HDR10 intermediate created "
-        << width << "x" << height
-        << std::endl;
-}
-void destroyHDREncodeResources()
-{
-    if(g_hdrEncodePipeline)
-    {
-        vkDestroyPipeline(g_device, g_hdrEncodePipeline, nullptr);
-        g_hdrEncodePipeline = VK_NULL_HANDLE;
-    }
-    if(g_hdrEncodePipelineLayout)
-    {
-        vkDestroyPipelineLayout(g_device, g_hdrEncodePipelineLayout, nullptr);
-        g_hdrEncodePipelineLayout = VK_NULL_HANDLE;
-    }
-    if(g_hdrEncodeDescriptorPool)
-    {
-        vkDestroyDescriptorPool(g_device, g_hdrEncodeDescriptorPool, nullptr);
-        g_hdrEncodeDescriptorPool = VK_NULL_HANDLE;
-        g_hdrEncodeDescriptorSet = VK_NULL_HANDLE;
-    }
-    if(g_hdrEncodeDescriptorSetLayout)
-    {
-        vkDestroyDescriptorSetLayout(
-            g_device,
-            g_hdrEncodeDescriptorSetLayout,
-            nullptr
-        );
-        g_hdrEncodeDescriptorSetLayout = VK_NULL_HANDLE;
-    }
-    if(g_hdr10View)
-    {
-        vkDestroyImageView(g_device, g_hdr10View, nullptr);
-        g_hdr10View = VK_NULL_HANDLE;
-    }
-    if(g_hdr10Image)
-    {
-        vkDestroyImage(g_device, g_hdr10Image, nullptr);
-        g_hdr10Image = VK_NULL_HANDLE;
-    }
-    if(g_hdr10Memory)
-    {
-        vkFreeMemory(g_device, g_hdr10Memory, nullptr);
-        g_hdr10Memory = VK_NULL_HANDLE;
-    }
-    g_hdr10Width = 0;
-    g_hdr10Height = 0;
-    g_hdr10Layout = VK_IMAGE_LAYOUT_UNDEFINED;
-}
 void destroyFGImage(
     VkImage& image,
     VkDeviceMemory& memory,
@@ -4169,6 +3944,9 @@ void createHitOffsetImage(uint32_t width,uint32_t height)
 }
 
 
+// Bloom mip 图创建时是 UNDEFINED；首次使用前必须显式转 GENERAL。
+static bool s_bloomMipLayoutsInitialized = false;
+
 void destroyBloomResources()
 {
     vkDestroyPipeline(g_device, g_bloomPrefilterPipeline, nullptr);
@@ -4182,9 +3960,11 @@ void destroyBloomResources()
 
     vkDestroyPipelineLayout(g_device, g_bloomPrefilterPipelineLayout, nullptr);
     vkDestroyPipelineLayout(g_device, g_bloomBlurPipelineLayout, nullptr);
+    vkDestroyPipelineLayout(g_device, g_bloomUpsamplePipelineLayout, nullptr);
     vkDestroyPipelineLayout(g_device, g_bloomCompositePipelineLayout, nullptr);
     g_bloomPrefilterPipelineLayout = VK_NULL_HANDLE;
     g_bloomBlurPipelineLayout = VK_NULL_HANDLE;
+    g_bloomUpsamplePipelineLayout = VK_NULL_HANDLE;
     g_bloomCompositePipelineLayout = VK_NULL_HANDLE;
 
     vkDestroyDescriptorPool(g_device, g_bloomDescriptorPool, nullptr);
@@ -4225,6 +4005,7 @@ void destroyBloomResources()
 
         g_bloomMips[level] = BloomMip{};
     }
+    s_bloomMipLayoutsInitialized = false;
 }
 void createBloomMipImage(BloomMip& mip, uint32_t width, uint32_t height)
 {
@@ -4277,6 +4058,15 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
         return;
     }
 
+    if(g_aeStateBuffer == VK_NULL_HANDLE)
+    {
+        createAeStateBuffers();
+    }
+    if(g_aeStateBuffer == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
     for(uint32_t level = 0u; level < BLOOM_MIP_COUNT; ++level)
     {
         const uint32_t divisor = 1u << (level + 1u);
@@ -4297,13 +4087,15 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
     }
 
     {
-        VkDescriptorSetLayoutBinding bindings[2]{};
+        VkDescriptorSetLayoutBinding bindings[3]{};
         bindings[0] = { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
             VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
         bindings[1] = { 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
             VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+        bindings[2] = { 2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
+            VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
         VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        info.bindingCount = 2u;
+        info.bindingCount = 3u;
         info.pBindings = bindings;
         check(vkCreateDescriptorSetLayout(g_device, &info, nullptr, &g_bloomPrefilterSetLayout),
             "bloom prefilter set layout failed");
@@ -4336,13 +4128,14 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
     }
 
     {
-        VkDescriptorPoolSize poolSizes[2] = {
+        VkDescriptorPoolSize poolSizes[3] = {
             { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u + (BLOOM_MIP_COUNT - 1u) * 2u + 1u },
-            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u + (BLOOM_MIP_COUNT - 1u) * 2u + 1u }
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u + (BLOOM_MIP_COUNT - 1u) * 2u + 1u },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u }
         };
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = (BLOOM_MIP_COUNT - 1u) * 2u + 2u;
-        poolInfo.poolSizeCount = 2u;
+        poolInfo.poolSizeCount = 3u;
         poolInfo.pPoolSizes = poolSizes;
         check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &g_bloomDescriptorPool),
             "bloom descriptor pool failed");
@@ -4377,6 +4170,11 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
         sceneInfo.imageView = g_dlssOutputView;
         sceneInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
+        VkDescriptorBufferInfo aeStateInfo{};
+        aeStateInfo.buffer = g_aeStateBuffer;
+        aeStateInfo.offset = 0u;
+        aeStateInfo.range = VK_WHOLE_SIZE;
+
         VkDescriptorImageInfo mipInfo[BLOOM_MIP_COUNT]{};
         for(uint32_t level = 0u; level < BLOOM_MIP_COUNT; ++level)
         {
@@ -4385,7 +4183,7 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
             mipInfo[level].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
 
-        VkWriteDescriptorSet writes[(BLOOM_MIP_COUNT - 1u) * 4u + 4u]{};
+        VkWriteDescriptorSet writes[(BLOOM_MIP_COUNT - 1u) * 4u + 5u]{};
         uint32_t writeCount = 0u;
 
         writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
@@ -4394,6 +4192,9 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
         writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
             g_bloomPrefilterSet, 1u, 0u, 1u,
             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mipInfo[0], nullptr, nullptr };
+        writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_bloomPrefilterSet, 2u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &aeStateInfo, nullptr };
 
         for(uint32_t level = 1u; level < BLOOM_MIP_COUNT; ++level)
         {
@@ -4422,9 +4223,15 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
     }
 
     {
+        VkPushConstantRange prefilterPushRange{};
+        prefilterPushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        prefilterPushRange.offset = 0u;
+        prefilterPushRange.size = static_cast<uint32_t>(sizeof(BloomPrefilterPush));
         VkPipelineLayoutCreateInfo prefilterLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         prefilterLayoutInfo.setLayoutCount = 1u;
         prefilterLayoutInfo.pSetLayouts = &g_bloomPrefilterSetLayout;
+        prefilterLayoutInfo.pushConstantRangeCount = 1u;
+        prefilterLayoutInfo.pPushConstantRanges = &prefilterPushRange;
         check(vkCreatePipelineLayout(g_device, &prefilterLayoutInfo, nullptr,
             &g_bloomPrefilterPipelineLayout), "bloom prefilter layout failed");
 
@@ -4433,6 +4240,18 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
         blurLayoutInfo.pSetLayouts = &g_bloomBlurSetLayout;
         check(vkCreatePipelineLayout(g_device, &blurLayoutInfo, nullptr,
             &g_bloomBlurPipelineLayout), "bloom blur layout failed");
+
+        VkPushConstantRange upsamplePushRange{};
+        upsamplePushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        upsamplePushRange.offset = 0u;
+        upsamplePushRange.size = static_cast<uint32_t>(sizeof(BloomUpsamplePush));
+        VkPipelineLayoutCreateInfo upsampleLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        upsampleLayoutInfo.setLayoutCount = 1u;
+        upsampleLayoutInfo.pSetLayouts = &g_bloomBlurSetLayout;
+        upsampleLayoutInfo.pushConstantRangeCount = 1u;
+        upsampleLayoutInfo.pPushConstantRanges = &upsamplePushRange;
+        check(vkCreatePipelineLayout(g_device, &upsampleLayoutInfo, nullptr,
+            &g_bloomUpsamplePipelineLayout), "bloom upsample layout failed");
 
         VkPushConstantRange compositePushRange{};
         compositePushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -4455,7 +4274,7 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
         VkPipelineLayout pipelineLayouts[4] = {
             g_bloomPrefilterPipelineLayout,
             g_bloomBlurPipelineLayout,
-            g_bloomBlurPipelineLayout,
+            g_bloomUpsamplePipelineLayout,
             g_bloomCompositePipelineLayout
         };
         VkPipeline* pipelines[4] = {
@@ -4500,6 +4319,7 @@ void createBloomResources(uint32_t outputWidth, uint32_t outputHeight)
 // 回退：设 ORION_BLOOM_SKIP_ZERO=0 恢复照旧录制整条链。
 void recordBloom(VkCommandBuffer cmd)
 {
+    if(colorNeutralDiagnosticActive()) return;
     ScopedVkDebugLabel bloomLabel(cmd, "Bloom");
     static const bool skipZeroBloom = []()
     {
@@ -4537,6 +4357,34 @@ void recordBloom(VkCommandBuffer cmd)
         return;
     }
 
+    // 新建 mip 图的 VkImage 是 UNDEFINED；descriptor 却按 GENERAL 绑定。
+    // 首次使用前必须显式转 GENERAL，否则首帧 bloom 读写处于未定义布局。
+    if(!s_bloomMipLayoutsInitialized)
+    {
+        VkImageMemoryBarrier mipBarriers[BLOOM_MIP_COUNT]{};
+        for(uint32_t level = 0u; level < BLOOM_MIP_COUNT; ++level)
+        {
+            VkImageMemoryBarrier& b = mipBarriers[level];
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.srcAccessMask = 0u;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            b.image = g_bloomMips[level].image;
+            b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b.subresourceRange.levelCount = 1u;
+            b.subresourceRange.layerCount = 1u;
+        }
+        vkCmdPipelineBarrier(cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 0u, nullptr, 0u, nullptr,
+            BLOOM_MIP_COUNT, mipBarriers);
+        s_bloomMipLayoutsInitialized = true;
+    }
+
     {
         VkMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -4550,6 +4398,18 @@ void recordBloom(VkCommandBuffer cmd)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_bloomPrefilterPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
         g_bloomPrefilterPipelineLayout, 0u, 1u, &g_bloomPrefilterSet, 0u, nullptr);
+    {
+        BloomPrefilterPush prePush{};
+        prePush.manualEV = g_cgExposureEV.load();
+        prePush.gainR = g_postGainR.load();
+        prePush.gainG = g_postGainG.load();
+        prePush.gainB = g_postGainB.load();
+        prePush.threshold = 0.90f;
+        prePush.softKnee = 0.55f;
+        prePush.fireflyClamp = 16.0f;
+        vkCmdPushConstants(cmd, g_bloomPrefilterPipelineLayout,
+            VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(BloomPrefilterPush), &prePush);
+    }
     vkCmdDispatch(cmd,
         (g_bloomMips[0].width + 7u) / 8u,
         (g_bloomMips[0].height + 7u) / 8u, 1u);
@@ -4584,7 +4444,10 @@ void recordBloom(VkCommandBuffer cmd)
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &barrier, 0u, nullptr, 0u, nullptr);
 
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-            g_bloomBlurPipelineLayout, 0u, 1u, &g_bloomUpsampleSets[level], 0u, nullptr);
+            g_bloomUpsamplePipelineLayout, 0u, 1u, &g_bloomUpsampleSets[level], 0u, nullptr);
+        BloomUpsamplePush upPush{ 1.0f, 0.58f };
+        vkCmdPushConstants(cmd, g_bloomUpsamplePipelineLayout,
+            VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(BloomUpsamplePush), &upPush);
         vkCmdDispatch(cmd,
             (g_bloomMips[level - 1u].width + 7u) / 8u,
             (g_bloomMips[level - 1u].height + 7u) / 8u, 1u);
@@ -4608,7 +4471,131 @@ void recordBloom(VkCommandBuffer cmd)
     vkCmdDispatch(cmd,
         (g_dlssOutputWidth + 7u) / 8u,
         (g_dlssOutputHeight + 7u) / 8u, 1u);
+
+    // Bloom composite 写的是 g_dlssOutputImage；紧接着的 rr_display_post 会以
+    // storage image 读同一张图（不锐化时还会原地写）。两者是连续 dispatch，
+    // 没有自动可见性保证，必须显式建立 SHADER_WRITE → SHADER_READ/WRITE 依赖。
+    VkMemoryBarrier bloomToDisplay{};
+    bloomToDisplay.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    bloomToDisplay.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    bloomToDisplay.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &bloomToDisplay, 0u, nullptr, 0u, nullptr);
 }
+
+void destroyRcasResources()
+{
+    if(g_rcasOutputView != VK_NULL_HANDLE)
+    {
+        vkDestroyImageView(g_device, g_rcasOutputView, nullptr);
+        g_rcasOutputView = VK_NULL_HANDLE;
+    }
+    if(g_rcasOutputImage != VK_NULL_HANDLE)
+    {
+        vkDestroyImage(g_device, g_rcasOutputImage, nullptr);
+        g_rcasOutputImage = VK_NULL_HANDLE;
+    }
+    if(g_rcasOutputMemory != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, g_rcasOutputMemory, nullptr);
+        g_rcasOutputMemory = VK_NULL_HANDLE;
+    }
+    g_rcasOutputWidth = 0u;
+    g_rcasOutputHeight = 0u;
+    g_rcasOutputLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+// RCAS 已融合进 rr_display_post.comp；这里只建"锐化时的写目标"图。
+void createRcasResources(uint32_t width, uint32_t height)
+{
+    check(FGDeviceWaitIdle(g_device), "wait device before RCAS recreate failed");
+    destroyRcasResources();
+    if(width == 0u || height == 0u || g_dlssOutputView == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    VkImageCreateInfo imageInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    imageInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    imageInfo.extent = { width, height, 1u };
+    imageInfo.mipLevels = 1u;
+    imageInfo.arrayLayers = 1u;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    check(vkCreateImage(g_device, &imageInfo, nullptr, &g_rcasOutputImage), "RCAS output image failed");
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g_device, g_rcasOutputImage, &req);
+    VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = findMemoryType(g_physicalDevice, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(g_device, &alloc, nullptr, &g_rcasOutputMemory), "RCAS output memory failed");
+    check(vkBindImageMemory(g_device, g_rcasOutputImage, g_rcasOutputMemory, 0u), "RCAS output bind failed");
+
+    VkImageViewCreateInfo viewInfo{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    viewInfo.image = g_rcasOutputImage;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    viewInfo.subresourceRange.levelCount = 1u;
+    viewInfo.subresourceRange.layerCount = 1u;
+    check(vkCreateImageView(g_device, &viewInfo, nullptr, &g_rcasOutputView), "RCAS output view failed");
+
+    g_rcasOutputWidth = width;
+    g_rcasOutputHeight = height;
+    g_rcasOutputLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool ensureRcasOutputImage(uint32_t width, uint32_t height)
+{
+    if(width == 0u || height == 0u || g_dlssOutputView == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+    if(g_rcasOutputImage == VK_NULL_HANDLE ||
+       g_rcasOutputWidth != width ||
+       g_rcasOutputHeight != height)
+    {
+        createRcasResources(width, height);
+    }
+    return g_rcasOutputImage != VK_NULL_HANDLE &&
+           g_rcasOutputView != VK_NULL_HANDLE;
+}
+
+void bindDisplayPostWriteTarget(VkImageView targetView)
+{
+    if(g_displayPostDescriptorSet == VK_NULL_HANDLE || targetView == VK_NULL_HANDLE)
+    {
+        return;
+    }
+    if(s_boundDisplayPostWriteSet == g_displayPostDescriptorSet &&
+       s_boundDisplayPostWriteView == targetView)
+    {
+        return;
+    }
+    if(s_boundDisplayPostWriteSet == g_displayPostDescriptorSet &&
+       s_boundDisplayPostWriteView != VK_NULL_HANDLE)
+    {
+        FGDeviceWaitIdle(g_device);
+    }
+    VkDescriptorImageInfo outInfo{};
+    outInfo.imageView = targetView;
+    outInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = g_displayPostDescriptorSet;
+    write.dstBinding = 4u;
+    write.descriptorCount = 1u;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write.pImageInfo = &outInfo;
+    vkUpdateDescriptorSets(g_device, 1u, &write, 0u, nullptr);
+    s_boundDisplayPostWriteSet = g_displayPostDescriptorSet;
+    s_boundDisplayPostWriteView = targetView;
+}
+
 void createDLSSOutputImage(uint32_t width,uint32_t height)
 {
     check(
@@ -4781,7 +4768,8 @@ void createDLSSOutputImage(uint32_t width,uint32_t height)
         ),
         "create DLSS output view failed"
     );
-    updateSDRPostDescriptor();
+    updateDisplayPostDescriptor();
+    destroyRcasResources();
 
 
     g_dlssOutputWidth=width;

@@ -90,8 +90,11 @@ public class RenderTypeFeatureRendererMixin {
         if ((Object) this instanceof net.minecraft.client.renderer.feature.ItemFeatureRenderer) {
             com.example.client.LevelPhaseProbe.itemPrepTail();
         }
-        final long captureStart = System.nanoTime();
+        final boolean probe = com.example.client.LevelPhaseProbe.probeEnabled();
+        final long captureStart = probe ? System.nanoTime() : 0L;
         EntityRtCapture.endCustomGroup();
-        com.example.client.LevelPhaseProbe.captureGenericAdd(System.nanoTime() - captureStart);
+        if (probe && captureStart != 0L) {
+            com.example.client.LevelPhaseProbe.captureGenericAdd(System.nanoTime() - captureStart);
+        }
     }
 }

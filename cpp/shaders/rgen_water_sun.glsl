@@ -179,7 +179,7 @@ const float WATER_EXTINCTION_DISTANCE =
         rayQueryInitializeEXT(
             waterSunVisQuery,
             topLevelAS,
-            secondaryTraverseFlags() | gl_RayFlagsTerminateOnFirstHitEXT,
+            SECONDARY_TRAVERSE_FLAGS_4STATE | gl_RayFlagsTerminateOnFirstHitEXT,
             0xcfu,
             currentOrigin,
             0.02,
@@ -223,7 +223,7 @@ const float WATER_EXTINCTION_DISTANCE =
             0.02,
             currentDir,
             10000.0,
-            secondaryTraverseFlags(),
+            SECONDARY_TRAVERSE_FLAGS_4STATE,
             0xcfu,
             step
         );
@@ -236,7 +236,7 @@ const float WATER_EXTINCTION_DISTANCE =
                 0.02,
                 currentDir,
                 10000.0,
-                secondaryTraverseFlags(),
+                SECONDARY_TRAVERSE_FLAGS_4STATE,
                 0xcfu,
                 step
             );
@@ -250,7 +250,7 @@ const float WATER_EXTINCTION_DISTANCE =
             #endif
             traceRayEXT(
                 topLevelAS,
-                secondaryTraverseFlags(),
+                SECONDARY_TRAVERSE_FLAGS_4STATE,
                 0xcfu,
                 0,
                 0,
@@ -280,7 +280,7 @@ const float WATER_EXTINCTION_DISTANCE =
 
 if(hitMaterialId >= 2.5)
 {
-    if(hitMaterialId < 3.5)
+    if(hitMaterialId < 3.5 && !isClearGlassHit(payload.state))
     {
         transmittance *=
             glassSheetTransmission(

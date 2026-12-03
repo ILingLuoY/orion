@@ -460,6 +460,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         }
 
         g_sectionBLAS.clear();
+        ++g_terrainBlasMutationSerial;
 
         destroyBlasCompactionResources();
         destroyGeomGpuTimestampResources();
@@ -471,6 +472,11 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         if(g_tlasScratchMemory)vkFreeMemory(g_device,g_tlasScratchMemory,nullptr);
         if(g_tlasInstanceBuffer)vkDestroyBuffer(g_device,g_tlasInstanceBuffer,nullptr);
         if(g_tlasInstanceMemory)vkFreeMemory(g_device,g_tlasInstanceMemory,nullptr);
+        if(g_tlasInstancesMapped != nullptr && g_tlasInstancesMemory != VK_NULL_HANDLE)
+        {
+            vkUnmapMemory(g_device, g_tlasInstancesMemory);
+            g_tlasInstancesMapped = nullptr;
+        }
         if(g_tlasInstancesBuffer)vkDestroyBuffer(g_device,g_tlasInstancesBuffer,nullptr);
         if(g_tlasInstancesMemory)vkFreeMemory(g_device,g_tlasInstancesMemory,nullptr);
         // 2026-11-14：映射已随 VkDeviceMemory 销毁，留着旧地址会让看门狗的
@@ -491,72 +497,82 @@ destroySharcUpdatePipeline();
         if(g_rayTracingPipeline)vkDestroyPipeline(g_device,g_rayTracingPipeline,nullptr);
         if(g_rayTracingPipelineLayout)vkDestroyPipelineLayout(g_device,g_rayTracingPipelineLayout,nullptr);
         if(g_rayTracingDescriptorSetLayout)vkDestroyDescriptorSetLayout(g_device,g_rayTracingDescriptorSetLayout,nullptr);
-        if(g_sdrPostPipeline)
+        if(g_displayPostPipeline)
         {
             vkDestroyPipeline(
                 g_device,
-                g_sdrPostPipeline,
+                g_displayPostPipeline,
                 nullptr
             );
 
-            g_sdrPostPipeline =
+            g_displayPostPipeline =
                 VK_NULL_HANDLE;
 
         }
-
-
-        if(g_hdrPostPipeline)
+        destroyRcasResources();
+        destroyBloomResources();
+        if(g_bloomSampler != VK_NULL_HANDLE)
         {
-            vkDestroyPipeline(
-                g_device,
-                g_hdrPostPipeline,
-                nullptr
-            );
-
-            g_hdrPostPipeline =
-                VK_NULL_HANDLE;
+            vkDestroySampler(g_device, g_bloomSampler, nullptr);
+            g_bloomSampler = VK_NULL_HANDLE;
         }
 
 
-        if(g_sdrPostPipelineLayout)
+        if(g_displayPostPipelineLayout)
         {
             vkDestroyPipelineLayout(
                 g_device,
-                g_sdrPostPipelineLayout,
+                g_displayPostPipelineLayout,
                 nullptr
             );
 
-            g_sdrPostPipelineLayout =
+            g_displayPostPipelineLayout =
                 VK_NULL_HANDLE;
         }
 
 
-        if(g_sdrPostDescriptorPool)
+        if(g_displayPostDescriptorPool)
         {
             vkDestroyDescriptorPool(
                 g_device,
-                g_sdrPostDescriptorPool,
+                g_displayPostDescriptorPool,
                 nullptr
             );
 
-            g_sdrPostDescriptorPool =
+            g_displayPostDescriptorPool =
                 VK_NULL_HANDLE;
 
-            g_sdrPostDescriptorSet =
+            g_displayPostDescriptorSet =
                 VK_NULL_HANDLE;
         }
 
 
-        if(g_sdrPostDescriptorSetLayout)
+        if(g_displayPostDescriptorSetLayout)
         {
             vkDestroyDescriptorSetLayout(
                 g_device,
-                g_sdrPostDescriptorSetLayout,
+                g_displayPostDescriptorSetLayout,
                 nullptr
             );
 
-            g_sdrPostDescriptorSetLayout =
+            g_displayPostDescriptorSetLayout =
                 VK_NULL_HANDLE;
+        }
+
+        destroyColorDiagnosticResources();
+
+        // 显示后处理 UBO（持久映射）
+        if(g_postDisplayUboBuffer != VK_NULL_HANDLE)
+        {
+            if(g_postDisplayUboMapped != nullptr)
+            {
+                vkUnmapMemory(g_device, g_postDisplayUboMemory);
+                g_postDisplayUboMapped = nullptr;
+            }
+            vkDestroyBuffer(g_device, g_postDisplayUboBuffer, nullptr);
+            g_postDisplayUboBuffer = VK_NULL_HANDLE;
+            vkFreeMemory(g_device, g_postDisplayUboMemory, nullptr);
+            g_postDisplayUboMemory = VK_NULL_HANDLE;
         }
 
         if(g_aces2BakePipeline)
@@ -892,7 +908,7 @@ destroySharcUpdatePipeline();
     for(uint32_t i=0u;i<RT_DESCRIPTOR_RING_SIZE;++i){g_rtDescriptorRingLastUsedFrame[i]=UINT64_MAX;}
     memset(g_rtDescriptorWrittenBindingCount,0,sizeof(g_rtDescriptorWrittenBindingCount));
     g_tlasScratchBuffer=VK_NULL_HANDLE;g_tlasScratchMemory=VK_NULL_HANDLE;g_tlasScratchCapacity=0;g_tlasAsSize=0;g_tlasInstancesCapacity=0;g_tlasInstanceCount=0;g_tlasInstanceBuffer=VK_NULL_HANDLE;g_tlasInstanceMemory=VK_NULL_HANDLE;g_tlasBuffer=VK_NULL_HANDLE;g_tlasMemory=VK_NULL_HANDLE;
-    g_tlasInstancesBuffer=VK_NULL_HANDLE;g_tlasInstancesMemory=VK_NULL_HANDLE;g_tlasInstancesAddress=0;
+    g_tlasInstancesBuffer=VK_NULL_HANDLE;g_tlasInstancesMemory=VK_NULL_HANDLE;g_tlasInstancesMapped=nullptr;g_tlasInstancesAddress=0;
     g_tlasDescriptorHandle=VK_NULL_HANDLE;
     g_blasScratchBuffer=VK_NULL_HANDLE;g_blasScratchMemory=VK_NULL_HANDLE;g_blasBuffer=VK_NULL_HANDLE;g_blasMemory=VK_NULL_HANDLE;
     g_blasDeviceAddress=g_blasScratchAddress=g_tlasDeviceAddress=g_tlasScratchAddress=g_tlasInstanceDeviceAddress=0;
@@ -916,6 +932,8 @@ destroySharcUpdatePipeline();
         g_dhLodSpatialOwners.clear();
         g_dhLodSpatialSnapshot.clear();
         g_dirtySectionKeys.clear();
+        g_dirtyDynamicClassKeys.clear();
+        g_thirdPersonImmediateRebuild.store(false, std::memory_order_release);
         g_forceSectionASReset = false;
         g_worldGeometryDirty.store(false, std::memory_order_release);
     }

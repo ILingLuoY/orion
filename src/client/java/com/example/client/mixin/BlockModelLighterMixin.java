@@ -31,6 +31,56 @@ public class BlockModelLighterMixin {
     @Unique
     private static final boolean STRIP_VANILLA_RASTER_SHADE = true;
 
+    /**
+     * 门探针开关：{@code -Dorion.doorProbe=1}。
+     *
+     * <p>用途：确认“门上半格整体偏暗”到底是<b>网格里烘的四个顶点光照值</b>造成的，
+     * 还是后续 RT 侧引入的。门的上下两半是两个不同方块、走同一条 {@code prepareQuad*}
+     * 路径，所以只要把两者在写入 {@code QuadInstance} 时的 lightCoords 打出来对比，
+     * 一眼就能定责。每秒最多一行，且只打印玩家 5 格内的门。</p>
+     */
+    @Unique
+    private static final boolean DOOR_PROBE =
+            Boolean.getBoolean("orion.doorProbe")
+                    || "1".equals(System.getProperty("orion.doorProbe"));
+
+    @Unique
+    private static long vulkan$doorProbeLastNs;
+
+    @Unique
+    private static void vulkan$probeDoor(
+            final BlockState state,
+            final BlockPos pos,
+            final QuadInstance outputInstance
+    ) {
+        if (!DOOR_PROBE
+                || !(state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock)) {
+            return;
+        }
+        final long now = System.nanoTime();
+        if (now - vulkan$doorProbeLastNs < 1_000_000_000L) {
+            return;
+        }
+        final var player = net.minecraft.client.Minecraft.getInstance().player;
+        if (player == null
+                || player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > 36.0) {
+            return;
+        }
+        vulkan$doorProbeLastNs = now;
+        final StringBuilder line = new StringBuilder("[RTX-DOOR] pos=").append(pos)
+                .append(" half=").append(state.getValue(net.minecraft.world.level.block.DoorBlock.HALF))
+                .append(" facing=").append(state.getValue(net.minecraft.world.level.block.DoorBlock.FACING));
+        for (int vertex = 0; vertex < 4; ++vertex) {
+            final int light = outputInstance.getLightCoords(vertex);
+            line.append(" v").append(vertex)
+                    .append("(sky=").append(light >> 16 & 0xFFFF)
+                    .append(",block=").append(light & 0xFFFF)
+                    .append(",color=").append(Integer.toHexString(outputInstance.getColor(vertex)))
+                    .append(')');
+        }
+        System.out.println(line);
+    }
+
     @Unique
     private static final IdentityHashMap<Block, Integer> STAINED_PANE_MARKERS =
             vulkan$createStainedPaneMarkers();
@@ -143,6 +193,7 @@ public class BlockModelLighterMixin {
             QuadInstance outputInstance,
             CallbackInfo ci
     ) {
+        vulkan$probeDoor(state, pos, outputInstance);
         if (STRIP_VANILLA_RASTER_SHADE) {
             outputInstance.setColor(-1);
         }
@@ -166,6 +217,7 @@ public class BlockModelLighterMixin {
             QuadInstance outputInstance,
             CallbackInfo ci
     ) {
+        vulkan$probeDoor(state, pos, outputInstance);
         if (STRIP_VANILLA_RASTER_SHADE) {
             outputInstance.setColor(-1);
         }

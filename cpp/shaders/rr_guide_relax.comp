@@ -16,7 +16,7 @@ layout(binding = 7) uniform CameraProperties
     #include "camera_ubo.glsl"
 } cam;
 layout(binding = 8, rg16f) readonly uniform image2D primaryMotionImage;
-layout(binding = 9, rg16f) writeonly uniform image2D specularMotionImage;
+layout(binding = 9, rg16f) uniform image2D specularMotionImage;
 layout(binding = 10) uniform sampler3D fogIntegrated;
 layout(binding = 11, rgba16f) readonly uniform image3D fogDensityMeta;
 
@@ -39,6 +39,10 @@ layout(push_constant) uniform RRGuideRelaxPush
 
 #ifndef RR_FOG_GUIDE_MODULATE
 #define RR_FOG_GUIDE_MODULATE 1
+#endif
+
+#ifndef ORION_GLASS_CAUSTICA_COHERENT_GUIDES
+#define ORION_GLASS_CAUSTICA_COHERENT_GUIDES 1
 #endif
 
 const float NEIGHBOR_EPS = 0.00002;
@@ -127,6 +131,10 @@ void main()
     accumRelaxNeighbor(local + ivec2( 0,-1), n0, deltaNeighbor, normalSpread);
     accumRelaxNeighbor(local + ivec2( 0, 1), n0, deltaNeighbor, normalSpread);
 
+#if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
+    float roughness = clamp(center.w, 0.0, 1.0);
+    float relaxed = roughness;
+#else
     float gate = max(deltaHere, deltaNeighbor);
     float relax = clamp((normalSpread - NEIGHBOR_EPS) * NEIGHBOR_SCALE, 0.0, 1.0);
     relax = clamp(relax * pc.relaxScale * gate, 0.0, 1.0);
@@ -146,15 +154,29 @@ void main()
         1.0
     );
 #endif
+#endif
 
     // Specular motion vectors for DLSS-RR (virtual reflected point from primaryHit + specHitDist)
     vec2 primaryMV = imageLoad(primaryMotionImage, pixel).rg;
-    vec2 specMV = primaryMV;
     float specHitDist = imageLoad(specularHitDistanceImage, pixel).r;
+#if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
+    const bool glassPixelPreserveSpecMV = (deltaHere > 0.5);
+    vec2 specMV = glassPixelPreserveSpecMV
+        ? imageLoad(specularMotionImage, pixel).rg
+        : primaryMV;
+    const bool allowSpecVirtualMV =
+        !glassPixelPreserveSpecMV &&
+        (centerDepth > 1.0e-6 && specHitDist > 0.05 && specHitDist < 50000.0 && roughness < 0.35);
+#else
+    vec2 specMV = primaryMV;
+    const bool allowSpecVirtualMV =
+        !(deltaHere > 0.5 && roughness >= 0.05) &&
+        (centerDepth > 1.0e-6 && specHitDist > 0.05 && specHitDist < 50000.0 && roughness < 0.35);
+#endif
     bool needRayReconstruct =
         (pc.farCloudDistance > 0.0) ||
         (pc.fogMaxDistance > 0.0) ||
-        (centerDepth > 1.0e-6 && specHitDist > 0.05 && specHitDist < 50000.0 && roughness < 0.35);
+        allowSpecVirtualMV;
 
     vec3 worldDirection = vec3(0.0, 0.0, -1.0);
     float nearPlane = 0.05;
@@ -176,7 +198,7 @@ void main()
             ? nearPlane / max(centerDepth * cosine, 1.0e-5)
             : 1.0e30;
 
-        if(centerDepth > 1.0e-6 && specHitDist > 0.05 && specHitDist < 50000.0 && roughness < 0.35)
+        if(allowSpecVirtualMV)
         {
             vec3 camOrigin = (cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
             vec3 virtualPos = camOrigin + worldDirection * (sceneDist + specHitDist);

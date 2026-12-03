@@ -14,14 +14,18 @@ layout(binding = 2, set = 0) uniform CameraProperties {
 #include "sharc_ubo.glsl"
 
 layout(push_constant) uniform SharcResolvePush {
-    uint sliceStride;
-    uint sliceOffset;
+    uint sliceBase;
+    uint sliceEntries;
 } pc;
 
 void main()
 {
-    const uint stride = max(pc.sliceStride, 1u);
-    const uint entryIndex = gl_GlobalInvocationID.x * stride + pc.sliceOffset;
+    const uint localIdx = gl_GlobalInvocationID.x;
+    if(localIdx >= pc.sliceEntries)
+    {
+        return;
+    }
+    const uint entryIndex = pc.sliceBase + localIdx;
 
     SharcParameters sharcParameters = sharcBuildParameters();
 

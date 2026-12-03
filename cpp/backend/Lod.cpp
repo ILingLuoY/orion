@@ -201,7 +201,7 @@ void appendVoxyLodQuads(
         for(int w = 32; w < width; w <<= 1) ++mipLevel;
         const float atlasSizeInv = 1.0f / static_cast<float>(g_voxyAtlasSize);
         float quadShade = 1.0f;
-        if(!voxyNoBakedShade && input[quad + 15u] != 0u)
+        if(!voxyNoBakedShade && input[quad + 15u] != 0u && input[quad + 15u] != 255u)
         {
             const float quadFaceTint = voxyQuadFaceTint(input.data() + quad);
             const float quadLightFactor = std::min(1.0f, std::max(0.0f,
@@ -874,13 +874,24 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
         info.sampler = g_voxyAtlasSampler;
         info.imageView = g_voxyAtlasView;
         info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = g_rayTracingDescriptorSet;
-        write.dstBinding = 45;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &info;
-        vkUpdateDescriptorSets(g_device, 1, &write, 0, nullptr);
+        const uint32_t ringCount = g_rtDescriptorRingReady ? RT_DESCRIPTOR_RING_SIZE : 1u;
+        for(uint32_t r = 0u; r < ringCount; ++r)
+        {
+            VkDescriptorSet dstSet = g_rtDescriptorRingReady
+                ? g_rtDescriptorRingSets[r]
+                : g_rayTracingDescriptorSet;
+            if(dstSet == VK_NULL_HANDLE)
+            {
+                continue;
+            }
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = dstSet;
+            write.dstBinding = 45;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &info;
+            vkUpdateDescriptorSets(g_device, 1, &write, 0, nullptr);
+        }
     }
     g_voxyAtlasContentHash = contentHash;
     g_voxyAtlasDescriptorSet = g_rayTracingDescriptorSet;

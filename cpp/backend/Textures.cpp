@@ -74,8 +74,9 @@ VkSampler getLinearSampler()
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateAtlas(
-    JNIEnv* env, jclass clazz, jlong imageView, jlong sampler)
+    JNIEnv* env, jclass clazz, jlong imageView, jlong sampler, jint colorVkFormat)
 {
+    g_atlasColorVkFormat.store(static_cast<int>(colorVkFormat));
     const bool atlasChanged =
         g_atlasImageView != (VkImageView)imageView ||
         g_atlasSampler != (VkSampler)sampler;
@@ -87,7 +88,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateAtl
 
         std::stringstream ps;
         ps << "[ATLAS HIJACK] C++ Received Atlas: ImageView=0x" << std::hex << imageView
-           << ", Sampler=0x" << sampler;
+           << ", Sampler=0x" << sampler
+           << std::dec << ", colorVkFormat=" << colorVkFormat;
         RTLog(ps.str());
     }
 
@@ -600,7 +602,8 @@ void pbrDownsampleLevelBySprite(
     const uint8_t* prev, uint32_t prevW, uint32_t prevH,
     uint8_t* cur, uint32_t curW, uint32_t curH,
     uint32_t level,
-    std::vector<uint8_t>& written)
+    std::vector<uint8_t>& written,
+    bool isSpecular)
 {
     written.assign(size_t(curW) * size_t(curH), 0u);
 
@@ -636,12 +639,26 @@ void pbrDownsampleLevelBySprite(
 
                 uint8_t* d = cur + (size_t(ry + y) * curW + (rx + x)) * 4u;
 
-                for (uint32_t c = 0u; c < 4u; ++c)
+                for (uint32_t c = 0u; c < 3u; ++c)
                 {
                     const uint32_t sum =
                         uint32_t(p00[c]) + uint32_t(p10[c]) +
                         uint32_t(p01[c]) + uint32_t(p11[c]);
                     d[c] = static_cast<uint8_t>((sum + 2u) / 4u);
+                }
+
+                const uint32_t sumA =
+                    uint32_t(p00[3]) + uint32_t(p10[3]) +
+                    uint32_t(p01[3]) + uint32_t(p11[3]);
+                if (isSpecular)
+                {
+                    d[3] = (sumA == 1020u)
+                        ? 255u
+                        : std::min<uint8_t>(254u, static_cast<uint8_t>(sumA / 4u));
+                }
+                else
+                {
+                    d[3] = static_cast<uint8_t>((sumA + 2u) / 4u);
                 }
 
                 written[size_t(ry + y) * curW + (rx + x)] = 1u;
@@ -709,23 +726,31 @@ void pbrDownsampleLevelBySprite(
     }
 }
 
-// LabPBR 1.3 `_s.a` encodes 0 and 255 as non-emissive; unifying 0 -> 255 prevents
-// BC7 lossy mixed-alpha modes and mip-downsample gradients from pulling cutout
-// plant edges down across the 255 -> 254 (0% -> 100%) emission cliff.
+// LabPBR 1.3 `_s.a` encodes 0 and 255 as 0% emission, and 1..254 as linear
+// emission (254 = 100%). Re-encode specularAtlas.a into inverted linear emission:
+//   255 = 0% emission (keeps BC7 Mode 1 lossless opaque-alpha path)
+//   0   = 100% emission (affine-linear: mip averaging conserves emission energy
+//         with no 255/254 cliff).
 static bool s_pbrUploadIsSpecular = false;
 
-static size_t sanitizeSpecularAlphaZero(uint8_t* rgba, size_t pixelCount)
+static size_t encodeSpecularInvertedEmissionAlpha(uint8_t* rgba, size_t pixelCount)
 {
-    size_t fixed = 0u;
+    size_t emissivePixels = 0u;
     for (size_t i = 0u; i < pixelCount; ++i)
     {
-        if (rgba[i * 4u + 3u] == 0u)
+        uint8_t& a = rgba[i * 4u + 3u];
+        if (a == 0u || a == 255u)
         {
-            rgba[i * 4u + 3u] = 255u;
-            ++fixed;
+            a = 255u;
+        }
+        else
+        {
+            const uint32_t linearEm = (uint32_t(a) * 255u + 127u) / 254u;
+            a = static_cast<uint8_t>(255u - linearEm);
+            ++emissivePixels;
         }
     }
-    return fixed;
+    return emissivePixels;
 }
 
 // 按 sprite 生成 mip 链并上传（RGBA8）。失败时清掉半成品，由调用方决定回退。
@@ -799,7 +824,7 @@ void uploadPbrSpriteMippedToVRAM(
     std::vector<uint8_t> prev(sourceBytes, sourceBytes + mip0Bytes);
     if (s_pbrUploadIsSpecular)
     {
-        sanitizeSpecularAlphaZero(prev.data(), size_t(width) * size_t(height));
+        encodeSpecularInvertedEmissionAlpha(prev.data(), size_t(width) * size_t(height));
     }
     std::memcpy(stagingBytes + offsets[0], prev.data(), mip0Bytes);
     std::vector<uint8_t> cur;
@@ -814,7 +839,7 @@ void uploadPbrSpriteMippedToVRAM(
 
         pbrDownsampleLevelBySprite(
             prev.data(), std::max(1u, width >> (l - 1u)), std::max(1u, height >> (l - 1u)),
-            cur.data(), lw, lh, l, written);
+            cur.data(), lw, lh, l, written, s_pbrUploadIsSpecular);
 
         std::memcpy(stagingBytes + offsets[l], cur.data(), cur.size());
         prev.swap(cur);
@@ -1348,11 +1373,8 @@ void uploadPbrBc7SpriteMipped(
         std::vector<uint8_t> prev(sourceBytes, sourceBytes + mip0Bytes);
         if (isSpecular)
         {
-            const size_t sanitized = sanitizeSpecularAlphaZero(prev.data(), size_t(width) * size_t(height));
-            if (sanitized > 0u)
-            {
-                RTLog("[PBR SPECULAR] sanitized A==0->255 pixels=" + std::to_string(sanitized));
-            }
+            const size_t emissivePixels = encodeSpecularInvertedEmissionAlpha(prev.data(), size_t(width) * size_t(height));
+            RTLog("[PBR SPECULAR] encoded inverted-linear emissive pixels=" + std::to_string(emissivePixels));
         }
         std::vector<uint8_t> cur;
         std::vector<uint8_t> written;
@@ -1369,7 +1391,7 @@ void uploadPbrBc7SpriteMipped(
 
             pbrDownsampleLevelBySprite(
                 prev.data(), std::max(1u, width >> (l - 1u)), std::max(1u, height >> (l - 1u)),
-                cur.data(), lw, lh, l, written);
+                cur.data(), lw, lh, l, written, isSpecular);
 
             pbrEncodeBc7Level(cur.data(), lw, lh, stagingBytes + offsets[l], params, isSpecular);
             prev.swap(cur);
@@ -1645,7 +1667,7 @@ void uploadTextureToVRAM(void* pixels, uint32_t width, uint32_t height, VkImage&
     std::memcpy(stagingMapped, pixels, static_cast<size_t>(imageSize));
     if (s_pbrUploadIsSpecular)
     {
-        sanitizeSpecularAlphaZero(static_cast<uint8_t*>(stagingMapped), size_t(width) * size_t(height));
+        encodeSpecularInvertedEmissionAlpha(static_cast<uint8_t*>(stagingMapped), size_t(width) * size_t(height));
     }
 
     VkBuffer stagingBuffer = g_textureUploadStaging;

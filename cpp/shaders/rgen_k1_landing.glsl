@@ -280,10 +280,22 @@ void matReuseStore(uint index)
 }
 
 // 消费者：读记录。返回 false = 本帧没有有效生产者记录（防御路径，退回原地解析）。
+// 2026-11-30 回绕碰撞修复：标签 8 位（(frameCount%255)+1），miss/水/玻璃像素的
+// 记录永远停留陈旧值，每 255 帧旧标签恰好撞上当前标签 ⇒ compose/消费者把
+// "255 帧前的旧命中"当本帧新鲜记录用（天空像素被旧朝向的地形/海面内容改写
+// = 用户报的"远处地形剪影闪电状闪现"）。生产者腿现在每帧给非命中像素写
+// 哨兵记录（hitDistance=-1 + 当前标签），这里同步要求 hitDistance>0 才算有效。
+// A/B：-DORION_MAT_REUSE_MISS_SENTINEL=0 回到旧行为（两处必须同值：
+// 本文件与 rgen_main_body.glsl 的生产者哨兵/compose 门）。
+#ifndef ORION_MAT_REUSE_MISS_SENTINEL
+#define ORION_MAT_REUSE_MISS_SENTINEL 1
+#endif
 bool matReuseLoad(uint index, out MatReuseRecord r)
 {
     r = matReuseRecords[index];
-    return (r.b.w >> 24u) == matReuseFrameTag();
+    return (r.b.w >> 24u) == matReuseFrameTag() &&
+        (ORION_MAT_REUSE_MISS_SENTINEL == 0 ||
+         uintBitsToFloat(r.a.x) > 0.0);
 }
 
 // 消费者：把记录字段灌回 payload。

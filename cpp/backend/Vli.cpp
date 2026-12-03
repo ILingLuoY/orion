@@ -25,6 +25,11 @@ static uint64_t s_vptLightGridLastGeoEpoch = 0u;
 static float s_vptLightGridLastRangeScale = -1.0f;
 static bool s_vptLightGridHasLastBuildTime = false;
 static std::chrono::steady_clock::time_point s_vptLightGridLastBuildTime{};
+static bool s_vptLightGridPendingOriginValid = false;
+static int32_t s_vptLightGridPendingOriginX = 0;
+static int32_t s_vptLightGridPendingOriginY = 0;
+static int32_t s_vptLightGridPendingOriginZ = 0;
+static uint32_t s_vptLightGridPendingLivePages = 0u;
 static std::atomic<bool> s_vptLightGridUrgentQueued{ false };
 static std::atomic<bool> s_vptLightGridUrgentDirty{ false };
 static std::atomic<float> s_vptLastCamX{ 0.0f };
@@ -872,6 +877,7 @@ void orionTrackedUpdateDescriptorSets(
         {
             if(
                 pDescriptorWrites[i].dstSet == g_rayTracingDescriptorSet &&
+                pDescriptorWrites[i].dstArrayElement == 0u &&
                 pDescriptorWrites[i].dstBinding < RT_DESCRIPTOR_MAX_BINDINGS
             )
             {
@@ -4955,6 +4961,81 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_removeLightChunk(
 }
 
 static VkDescriptorSet s_vptLightGridBoundSet = VK_NULL_HANDLE;
+static VkDescriptorSetLayout s_vptLightGridBuildSetLayout = VK_NULL_HANDLE;
+static VkDescriptorPool s_vptLightGridBuildPool = VK_NULL_HANDLE;
+static VkDescriptorSet s_vptLightGridBuildSet = VK_NULL_HANDLE;
+static VkBuffer s_vptBuildBoundCameraUbo = VK_NULL_HANDLE;
+static VkBuffer s_vptBuildBoundPageTable = VK_NULL_HANDLE;
+static VkBuffer s_vptBuildBoundPageBuffer = VK_NULL_HANDLE;
+static VkBuffer s_vptBuildBoundEmitterIndex = VK_NULL_HANDLE;
+static VkBuffer s_vptBuildBoundSourceDirectory = VK_NULL_HANDLE;
+static VkBuffer s_vptBuildBoundBackGrid = VK_NULL_HANDLE;
+
+static void resetVptLightGridBuildSetBindingsCache()
+{
+    s_vptBuildBoundCameraUbo = VK_NULL_HANDLE;
+    s_vptBuildBoundPageTable = VK_NULL_HANDLE;
+    s_vptBuildBoundPageBuffer = VK_NULL_HANDLE;
+    s_vptBuildBoundEmitterIndex = VK_NULL_HANDLE;
+    s_vptBuildBoundSourceDirectory = VK_NULL_HANDLE;
+    s_vptBuildBoundBackGrid = VK_NULL_HANDLE;
+}
+
+static bool syncVPTLightGridBuildDescriptorSet()
+{
+    if(s_vptLightGridBuildSet == VK_NULL_HANDLE ||
+       g_cameraUboBuffer == VK_NULL_HANDLE ||
+       g_vliPageTableBuffer == VK_NULL_HANDLE ||
+       g_vliPageBuffer == VK_NULL_HANDLE ||
+       g_vptEmitterIndexBuffer == VK_NULL_HANDLE ||
+       g_vptSourceDirectoryBuffer == VK_NULL_HANDLE ||
+       g_vptLightGridBackBuffer == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    if(s_vptBuildBoundCameraUbo == g_cameraUboBuffer &&
+       s_vptBuildBoundPageTable == g_vliPageTableBuffer &&
+       s_vptBuildBoundPageBuffer == g_vliPageBuffer &&
+       s_vptBuildBoundEmitterIndex == g_vptEmitterIndexBuffer &&
+       s_vptBuildBoundSourceDirectory == g_vptSourceDirectoryBuffer &&
+       s_vptBuildBoundBackGrid == g_vptLightGridBackBuffer)
+    {
+        return true;
+    }
+
+    const VkDescriptorBufferInfo infos[6] = {
+        { g_cameraUboBuffer, 0u, VK_WHOLE_SIZE },
+        { g_vliPageTableBuffer, 0u, VK_WHOLE_SIZE },
+        { g_vliPageBuffer, 0u, VK_WHOLE_SIZE },
+        { g_vptEmitterIndexBuffer, 0u, VK_WHOLE_SIZE },
+        { g_vptSourceDirectoryBuffer, 0u, VK_WHOLE_SIZE },
+        { g_vptLightGridBackBuffer, 0u, VK_WHOLE_SIZE },
+    };
+    const uint32_t bindings[6] = { 2u, 22u, 23u, 28u, 31u, 99u };
+
+    VkWriteDescriptorSet writes[6]{};
+    for(uint32_t i = 0u; i < 6u; ++i)
+    {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = s_vptLightGridBuildSet;
+        writes[i].dstBinding = bindings[i];
+        writes[i].descriptorCount = 1u;
+        writes[i].descriptorType =
+            (i == 0u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+
+    vkUpdateDescriptorSets(g_device, 6u, writes, 0u, nullptr);
+
+    s_vptBuildBoundCameraUbo = g_cameraUboBuffer;
+    s_vptBuildBoundPageTable = g_vliPageTableBuffer;
+    s_vptBuildBoundPageBuffer = g_vliPageBuffer;
+    s_vptBuildBoundEmitterIndex = g_vptEmitterIndexBuffer;
+    s_vptBuildBoundSourceDirectory = g_vptSourceDirectoryBuffer;
+    s_vptBuildBoundBackGrid = g_vptLightGridBackBuffer;
+    return true;
+}
 
 void updateVPTLightGridDescriptor()
 {
@@ -4992,6 +5073,18 @@ void destroyVPTLightGridResources()
         vkDestroyPipelineLayout(g_device, g_vptLightGridPipelineLayout, nullptr);
         g_vptLightGridPipelineLayout = VK_NULL_HANDLE;
     }
+    if(s_vptLightGridBuildPool != VK_NULL_HANDLE)
+    {
+        vkDestroyDescriptorPool(g_device, s_vptLightGridBuildPool, nullptr);
+        s_vptLightGridBuildPool = VK_NULL_HANDLE;
+    }
+    s_vptLightGridBuildSet = VK_NULL_HANDLE;
+    if(s_vptLightGridBuildSetLayout != VK_NULL_HANDLE)
+    {
+        vkDestroyDescriptorSetLayout(g_device, s_vptLightGridBuildSetLayout, nullptr);
+        s_vptLightGridBuildSetLayout = VK_NULL_HANDLE;
+    }
+    resetVptLightGridBuildSetBindingsCache();
     if(g_vptRestirSpatialPipeline != VK_NULL_HANDLE)
     {
         vkDestroyPipeline(g_device, g_vptRestirSpatialPipeline, nullptr);
@@ -5001,6 +5094,16 @@ void destroyVPTLightGridResources()
     {
         vkDestroyPipelineLayout(g_device, g_vptRestirSpatialPipelineLayout, nullptr);
         g_vptRestirSpatialPipelineLayout = VK_NULL_HANDLE;
+    }
+    if(g_vptLightGridBackBuffer != VK_NULL_HANDLE)
+    {
+        vkDestroyBuffer(g_device, g_vptLightGridBackBuffer, nullptr);
+        g_vptLightGridBackBuffer = VK_NULL_HANDLE;
+    }
+    if(g_vptLightGridBackMemory != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, g_vptLightGridBackMemory, nullptr);
+        g_vptLightGridBackMemory = VK_NULL_HANDLE;
     }
     if(g_vptLightGridBuffer != VK_NULL_HANDLE)
     {
@@ -5016,6 +5119,7 @@ void destroyVPTLightGridResources()
     g_vptRestirSpatialActiveFrame = false;
     s_vptLightGridCacheValid = false;
     s_vptLightGridSplitPhase = 0u;
+    s_vptLightGridPendingOriginValid = false;
     ++s_vptLightGridDataEpoch;
 }
 
@@ -5033,18 +5137,84 @@ void createVPTLightGridResources()
             g_vptLightGridMemory
         );
         updateVPTLightGridDescriptor();
-        RTLog("[VPT-M3] light grid buffer created bytes=" +
+        RTLog("[VPT-M3] light grid front buffer created bytes=" +
               std::to_string(static_cast<unsigned long long>(VPT_LIGHT_GRID_BYTES)));
+    }
+
+    if(g_vptLightGridBackBuffer == VK_NULL_HANDLE)
+    {
+        createBuffer(
+            g_device,
+            g_physicalDevice,
+            VPT_LIGHT_GRID_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            g_vptLightGridBackBuffer,
+            g_vptLightGridBackMemory
+        );
+        RTLog("[VPT-M3] light grid back buffer created bytes=" +
+              std::to_string(static_cast<unsigned long long>(VPT_LIGHT_GRID_BYTES)));
+    }
+
+    if(s_vptLightGridBuildSetLayout == VK_NULL_HANDLE)
+    {
+        const uint32_t bindings[6] = { 2u, 22u, 23u, 28u, 31u, 99u };
+        VkDescriptorSetLayoutBinding layoutBindings[6]{};
+        for(uint32_t i = 0u; i < 6u; ++i)
+        {
+            layoutBindings[i].binding = bindings[i];
+            layoutBindings[i].descriptorType =
+                (i == 0u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            layoutBindings[i].descriptorCount = 1u;
+            layoutBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dslInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        dslInfo.bindingCount = 6u;
+        dslInfo.pBindings = layoutBindings;
+        check(
+            vkCreateDescriptorSetLayout(g_device, &dslInfo, nullptr, &s_vptLightGridBuildSetLayout),
+            "[VPT-M3] create build descriptor set layout failed"
+        );
+    }
+
+    if(s_vptLightGridBuildPool == VK_NULL_HANDLE)
+    {
+        VkDescriptorPoolSize poolSizes[2]{
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5u },
+        };
+        VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        poolInfo.maxSets = 1u;
+        poolInfo.poolSizeCount = 2u;
+        poolInfo.pPoolSizes = poolSizes;
+        check(
+            vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &s_vptLightGridBuildPool),
+            "[VPT-M3] create build descriptor pool failed"
+        );
+    }
+
+    if(s_vptLightGridBuildSet == VK_NULL_HANDLE)
+    {
+        VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        allocInfo.descriptorPool = s_vptLightGridBuildPool;
+        allocInfo.descriptorSetCount = 1u;
+        allocInfo.pSetLayouts = &s_vptLightGridBuildSetLayout;
+        check(
+            vkAllocateDescriptorSets(g_device, &allocInfo, &s_vptLightGridBuildSet),
+            "[VPT-M3] allocate build descriptor set failed"
+        );
+        resetVptLightGridBuildSetBindingsCache();
     }
 
     auto createComputePipe = [](
         const char* spvPath,
         const char* tag,
+        VkDescriptorSetLayout setLayout,
         VkPipelineLayout& outLayout,
         VkPipeline& outPipeline
     )
     {
-        if(outPipeline != VK_NULL_HANDLE)
+        if(outPipeline != VK_NULL_HANDLE || setLayout == VK_NULL_HANDLE)
         {
             return;
         }
@@ -5061,7 +5231,7 @@ void createVPTLightGridResources()
 
             VkPipelineLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             layoutInfo.setLayoutCount = 1u;
-            layoutInfo.pSetLayouts = &g_rayTracingDescriptorSetLayout;
+            layoutInfo.pSetLayouts = &setLayout;
             layoutInfo.pushConstantRangeCount = 1u;
             layoutInfo.pPushConstantRanges = &pushRange;
             check(
@@ -5107,12 +5277,14 @@ void createVPTLightGridResources()
     createComputePipe(
         "shaders/vpt_light_grid_build.comp.spv",
         "[VPT-M3]",
+        s_vptLightGridBuildSetLayout,
         g_vptLightGridPipelineLayout,
         g_vptLightGridPipeline
     );
     createComputePipe(
         "shaders/vpt_restir_spatial.comp.spv",
         "[VPT-M4B]",
+        g_rayTracingDescriptorSetLayout,
         g_vptRestirSpatialPipelineLayout,
         g_vptRestirSpatialPipeline
     );
@@ -5123,7 +5295,9 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
     if(g_vptLightGridPipeline == VK_NULL_HANDLE ||
        g_vptLightGridPipelineLayout == VK_NULL_HANDLE ||
        g_vptLightGridBuffer == VK_NULL_HANDLE ||
-       g_rayTracingDescriptorSet == VK_NULL_HANDLE)
+       g_vptLightGridBackBuffer == VK_NULL_HANDLE ||
+       g_rayTracingDescriptorSet == VK_NULL_HANDLE ||
+       s_vptLightGridBuildSet == VK_NULL_HANDLE)
     {
         return;
     }
@@ -5131,6 +5305,10 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
     if(s_vptLightGridBoundSet != g_rayTracingDescriptorSet)
     {
         updateVPTLightGridDescriptor();
+    }
+    if(!syncVPTLightGridBuildDescriptorSet())
+    {
+        return;
     }
 
     const int32_t originX = static_cast<int32_t>(std::floor(g_prevCameraViewInverse[12] / 4.0f)) -
@@ -5149,27 +5327,30 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
     const bool urgentLightEdit =
         s_vptLightGridUrgentDirty.exchange(false, std::memory_order_acq_rel);
     const float rangeScale = g_localLightMaxDistance.load(std::memory_order_relaxed);
-    const bool hardUrgent =
+    const bool instantRebuild =
         urgentLightEdit ||
         !g_hasPrevCameraInverse ||
         !s_vptLightGridCacheValid ||
+        rangeScale != s_vptLightGridLastRangeScale;
+    const bool originShiftNeeded =
         std::abs(originX - s_vptLightGridLastOriginX) >= 4 ||
         std::abs(originY - s_vptLightGridLastOriginY) >= 3 ||
-        std::abs(originZ - s_vptLightGridLastOriginZ) >= 4 ||
-        rangeScale != s_vptLightGridLastRangeScale;
+        std::abs(originZ - s_vptLightGridLastOriginZ) >= 4;
     const bool streamDirty =
         g_vliNextPage != s_vptLightGridLastLivePages ||
         g_localLightRevision != s_vptLightGridLastLightRev ||
         s_vptLightGridDataEpoch != s_vptLightGridLastEpoch;
     const bool geoDirty =
         (s_vptLightGridGeoEpoch != s_vptLightGridLastGeoEpoch);
-    if(!hardUrgent && s_vptLightGridSplitPhase == 0u && !streamDirty && !geoDirty)
+    if(!instantRebuild && s_vptLightGridSplitPhase == 0u &&
+       !originShiftNeeded && !streamDirty && !geoDirty)
     {
         return;
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if(!hardUrgent && s_vptLightGridSplitPhase == 0u && s_vptLightGridHasLastBuildTime)
+    if(!instantRebuild && s_vptLightGridSplitPhase == 0u &&
+       !originShiftNeeded && s_vptLightGridHasLastBuildTime)
     {
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             now - s_vptLightGridLastBuildTime
@@ -5186,11 +5367,22 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
 
     uint32_t sliceMode = 0u;
     uint32_t dispatchGroups = VPT_LIGHT_GRID_CELLS;
-    if(hardUrgent)
+    int32_t buildOriginX = s_vptLightGridLastOriginX;
+    int32_t buildOriginY = s_vptLightGridLastOriginY;
+    int32_t buildOriginZ = s_vptLightGridLastOriginZ;
+    uint32_t buildLivePages = g_vliNextPage;
+    bool publishNow = false;
+
+    if(instantRebuild)
     {
         sliceMode = 0u;
         dispatchGroups = VPT_LIGHT_GRID_CELLS;
+        buildOriginX = originX;
+        buildOriginY = originY;
+        buildOriginZ = originZ;
+        buildLivePages = g_vliNextPage;
         s_vptLightGridSplitPhase = 0u;
+        s_vptLightGridPendingOriginValid = false;
         s_vptLightGridCacheValid = g_hasPrevCameraInverse;
         s_vptLightGridLastOriginX = originX;
         s_vptLightGridLastOriginY = originY;
@@ -5202,32 +5394,54 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
         s_vptLightGridLastRangeScale = rangeScale;
         s_vptLightGridHasLastBuildTime = true;
         s_vptLightGridLastBuildTime = now;
+        publishNow = true;
     }
     else
     {
+        if(s_vptLightGridSplitPhase == 0u || !s_vptLightGridPendingOriginValid)
+        {
+            s_vptLightGridPendingOriginX = originShiftNeeded ? originX : s_vptLightGridLastOriginX;
+            s_vptLightGridPendingOriginY = originShiftNeeded ? originY : s_vptLightGridLastOriginY;
+            s_vptLightGridPendingOriginZ = originShiftNeeded ? originZ : s_vptLightGridLastOriginZ;
+            s_vptLightGridPendingLivePages = g_vliNextPage;
+            s_vptLightGridPendingOriginValid = true;
+        }
+
+        buildOriginX = s_vptLightGridPendingOriginX;
+        buildOriginY = s_vptLightGridPendingOriginY;
+        buildOriginZ = s_vptLightGridPendingOriginZ;
+        buildLivePages = s_vptLightGridPendingLivePages;
+
         const uint32_t offset = s_vptLightGridSplitPhase;
         sliceMode = offset + 1u;
         dispatchGroups = (VPT_LIGHT_GRID_CELLS > offset)
             ? ((VPT_LIGHT_GRID_CELLS - 1u - offset) / 4u + 1u)
             : 0u;
+
         if(s_vptLightGridSplitPhase < 3u)
         {
             ++s_vptLightGridSplitPhase;
+            publishNow = false;
         }
         else
         {
             s_vptLightGridSplitPhase = 0u;
-            s_vptLightGridLastLivePages = g_vliNextPage;
+            s_vptLightGridPendingOriginValid = false;
+            s_vptLightGridLastOriginX = buildOriginX;
+            s_vptLightGridLastOriginY = buildOriginY;
+            s_vptLightGridLastOriginZ = buildOriginZ;
+            s_vptLightGridLastLivePages = buildLivePages;
             s_vptLightGridLastLightRev = g_localLightRevision;
             s_vptLightGridLastEpoch = s_vptLightGridDataEpoch;
             s_vptLightGridLastGeoEpoch = s_vptLightGridGeoEpoch;
+            s_vptLightGridHasLastBuildTime = true;
+            s_vptLightGridLastBuildTime = now;
+            publishNow = true;
         }
-        s_vptLightGridHasLastBuildTime = true;
-        s_vptLightGridLastBuildTime = now;
     }
 
     VkMemoryBarrier preBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    preBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    preBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     preBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(
         cmd,
@@ -5249,16 +5463,16 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
         g_vptLightGridPipelineLayout,
         0u,
         1u,
-        &g_rayTracingDescriptorSet,
+        &s_vptLightGridBuildSet,
         0u,
         nullptr
     );
 
     const uint32_t push[4] = {
-        static_cast<uint32_t>(s_vptLightGridLastOriginX),
-        static_cast<uint32_t>(s_vptLightGridLastOriginY),
-        static_cast<uint32_t>(s_vptLightGridLastOriginZ),
-        (g_vliNextPage & 0x1FFFFFFFu) | ((sliceMode & 7u) << 29u)
+        static_cast<uint32_t>(buildOriginX),
+        static_cast<uint32_t>(buildOriginY),
+        static_cast<uint32_t>(buildOriginZ),
+        (buildLivePages & 0x1FFFFFFFu) | ((sliceMode & 7u) << 29u)
     };
     vkCmdPushConstants(
         cmd,
@@ -5270,21 +5484,72 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd)
     );
     vkCmdDispatch(cmd, dispatchGroups, 1u, 1u);
 
-    VkMemoryBarrier postBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    postBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    postBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-        0u,
-        1u,
-        &postBarrier,
-        0u,
-        nullptr,
-        0u,
-        nullptr
-    );
+    if(publishNow)
+    {
+        VkMemoryBarrier copyPreBarriers[2]{};
+        copyPreBarriers[0].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        copyPreBarriers[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        copyPreBarriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        copyPreBarriers[1].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        copyPreBarriers[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        copyPreBarriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u,
+            2u,
+            copyPreBarriers,
+            0u,
+            nullptr,
+            0u,
+            nullptr
+        );
+
+        const VkBufferCopy swapCopy{ 0u, 0u, VPT_LIGHT_GRID_BYTES };
+        vkCmdCopyBuffer(
+            cmd,
+            g_vptLightGridBackBuffer,
+            g_vptLightGridBuffer,
+            1u,
+            &swapCopy
+        );
+
+        VkMemoryBarrier postBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        postBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        postBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            0u,
+            1u,
+            &postBarrier,
+            0u,
+            nullptr,
+            0u,
+            nullptr
+        );
+    }
+    else
+    {
+        VkMemoryBarrier midSliceBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        midSliceBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        midSliceBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u,
+            1u,
+            &midSliceBarrier,
+            0u,
+            nullptr,
+            0u,
+            nullptr
+        );
+    }
 }
 
 void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width, uint32_t height)

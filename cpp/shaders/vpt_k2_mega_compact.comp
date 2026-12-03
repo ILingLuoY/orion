@@ -20,6 +20,8 @@ layout(binding = 2, set = 0) uniform CameraProperties
     #include "camera_ubo.glsl"
 } cam;
 
+#include "rgen_bsdf_lobe_select.glsl"
+
 layout(binding = 78, set = 0, r8ui) uniform readonly uimage2D sparseActiveMaskImage;
 
 struct PTLandingRecord
@@ -122,11 +124,12 @@ vec3 getTimeDrivenSunDirection3D()
     );
 }
 
-bool computeRtLodDiffuseGiEnabled(ivec2 pixelCoord, float primaryHitDistance)
+bool computeRtLodDiffuseGi(ivec2 pixelCoord, float primaryHitDistance, out float outWeight)
 {
     const uint perfStage = cam.perfAblationStage.x;
     if(perfStage == 3u || perfStage == 4u || perfStage == 28u || perfStage == 30u)
     {
+        outWeight = 1.0;
         return false;
     }
 
@@ -139,45 +142,73 @@ bool computeRtLodDiffuseGiEnabled(ivec2 pixelCoord, float primaryHitDistance)
         cam.frameCount * 83492791u;
     const uint rtLodRandom = pcgHash(rtLodState);
 
+#ifndef ORION_GI_DISTANCE_TIER
+#define ORION_GI_DISTANCE_TIER 0
+#endif
+
     bool enabled = false;
+    outWeight = 1.0;
+#if ORION_GI_DISTANCE_TIER
     if(rtLodDistance < 64.0 * tierScale)
     {
         enabled = true;
+        outWeight = 1.0;
     }
     else if(rtLodDistance < 128.0 * tierScale)
     {
         enabled = (rtLodRandom & 1u) == 0u;
+        outWeight = 2.0;
     }
     else if(rtLodDistance < 160.0 * tierScale)
     {
         enabled = (rtLodRandom & 3u) == 0u;
+        outWeight = 4.0;
     }
     else if(rtLodDistance < 256.0 * tierScale)
     {
         enabled = ((rtLodRandom >> 5u) & 1u) == 0u;
+        outWeight = 8.0;
     }
     else if(rtLodDistance < 384.0 * tierScale)
     {
         enabled = ((rtLodRandom >> 6u) & 1u) == 0u;
+        outWeight = 16.0;
     }
     else
     {
         enabled = ((rtLodRandom >> 7u) & 1u) == 0u;
+        outWeight = 32.0;
     }
+#else
+    enabled = true;
+    outWeight = 1.0;
+#endif
 
     if(cam.giRayParams.x > 0.5f)
     {
         if(cam.giRayParams.x > 1.5f)
         {
             enabled = enabled && (((rtLodRandom >> 8u) & 3u) == 0u);
+            outWeight *= 4.0;
         }
         else
         {
             enabled = enabled && (((rtLodRandom >> 8u) & 1u) == 0u);
+            outWeight *= 2.0;
         }
     }
 
     return enabled;
+}
+
+float vptSparseRadianceScaleCompact()
+{
+    const float rate = clamp(cam.sparseParams.y, 0.0, 100.0) * 0.01;
+    if(rate <= 0.0 || rate >= 1.0)
+    {
+        return 1.0;
+    }
+    return 1.0 / max(rate, 1.0 / 255.0);
 }
 
 uint sharcUpdateBlockSize()
@@ -288,15 +319,23 @@ void main()
                                 : true;
                         }
 
-                        // Slot 3: K2-Loc-Glossy
+                        // Slots 3, 4 & 5: evaluate Glossy & Diffuse GI candidates together and apply
+                        // unbiased single-lobe stochastic BSDF split (Slot 5 SHaRC-Update stays independent).
+                        const vec2 rf = unpackHalf2x16(mr.a.w);
+                        const float dryRoughness = clamp(rf.x, 0.0, 1.0);
+                        const int f0MetalCode = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+
+                        bool needWaterSun = false;
+                        bool glossyCandidate = false;
+                        int glossySampleLevel = 3;
+                        bool halfSample = false;
+                        bool quarterSample = false;
+                        bool wetPossible = false;
+
                         if(mode3 != 0u)
                         {
-                            const vec2 rf = unpackHalf2x16(mr.a.w);
-                            const float roughness = rf.x;
-                            const float f0Metal = rf.y;
                             const vec3 hitNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
                             const float normalY = hitNormal.y;
-                            const int f0MetalCode = int(round(clamp(f0Metal, 0.0, 1.0) * 255.0));
                             const float rainStrength = overworldRainStrength();
                             const vec3 sunDir = getTimeDrivenSunDirection3D();
                             const vec3 toWaterDir = vec3(sunDir.x, -sunDir.y, sunDir.z);
@@ -318,13 +357,13 @@ void main()
 
                             const bool glossyDisabledByStage =
                                 (perfStage == 2u || perfStage == 4u || perfStage == 28u || perfStage == 29u);
-                            bool needGlossy =
+                            bool needGlossyBase =
                                 (cam.ssHybridParams.z >= 0.5f) &&
                                 !glossyDisabledByStage &&
                                 (primaryHitDistance < 160.0 * tierScale);
 
                             const bool needShorelineCheck =
-                                needGlossy &&
+                                needGlossyBase &&
                                 (cam.glassCausticParams.w > 0.5) &&
                                 (cam.waterSimState.w == 0u) &&
                                 (primaryHitDistance < 48.0);
@@ -347,84 +386,45 @@ void main()
                                 hitPosYComputed = true;
                             }
 
-                            const bool needWaterSun =
+                            needWaterSun =
                                 needWaterSunCand &&
                                 hitPosYComputed &&
                                 (hitPosY > waterY - 0.5) &&
                                 ((hitPosY - waterY) <= 64.0 * sunDir.y + 1.5);
 
-                            if(needGlossy)
+                            const bool shorelineBandPossible =
+                                needShorelineCheck &&
+                                hitPosYComputed &&
+                                (hitPosY > waterY - 0.65) &&
+                                (hitPosY < waterY + 1.70);
+                            wetPossible =
+                                (rainStrength > 0.01) || shorelineBandPossible;
+
+                            if(needGlossyBase)
                             {
                                 uint rtLodState =
                                     uint(pixelCoord.x) * 73856093u ^
                                     uint(pixelCoord.y) * 19349663u ^
                                     cam.frameCount * 83492791u;
                                 const uint rtLodRandom = pcgHash(rtLodState);
-                                const bool halfSample = ((rtLodRandom >> 3u) & 1u) == 0u;
-                                const bool quarterSample = ((rtLodRandom >> 3u) & 3u) == 0u;
+                                halfSample = ((rtLodRandom >> 3u) & 1u) == 0u;
+                                quarterSample = ((rtLodRandom >> 3u) & 3u) == 0u;
 
                                 const float glossyFullResDist = float(clamp(cam.perfSecondary.w, 16u, 96u));
-                                int glossySampleLevel = 0;
-                                if(primaryHitDistance >= glossyFullResDist &&
-                                   primaryHitDistance < 128.0 * tierScale)
-                                {
-                                    glossySampleLevel = 1;
-                                }
-                                else if(primaryHitDistance >= 128.0 * tierScale)
-                                {
-                                    glossySampleLevel = 2;
-                                }
-
-                                const bool shorelineBandPossible =
-                                    needShorelineCheck &&
-                                    hitPosYComputed &&
-                                    (hitPosY > waterY - 0.65) &&
-                                    (hitPosY < waterY + 1.70);
-                                const bool wetPossible =
-                                    (rainStrength > 0.01) || shorelineBandPossible;
-                                if(!wetPossible)
-                                {
-                                    if(evalPbr2ReflectionStrength(roughness, f0MetalCode) <= 0.0)
-                                    {
-                                        glossySampleLevel = 3;
-                                    }
-                                    else if(cam.giHalfParams.w > 0.5f)
-                                    {
-                                        if(f0MetalCode <= 15 &&
-                                           (roughness >= 0.80 ||
-                                            (primaryHitDistance >= 40.0 * tierScale && roughness >= 0.65) ||
-                                            (primaryHitDistance >= 72.0 * tierScale && roughness >= 0.50)))
-                                        {
-                                            glossySampleLevel = 3;
-                                        }
-                                        else if(roughness >= 0.65)
-                                        {
-                                            glossySampleLevel = max(glossySampleLevel, 2);
-                                        }
-                                        else if(roughness >= 0.30)
-                                        {
-                                            glossySampleLevel = max(glossySampleLevel, 1);
-                                        }
-                                    }
-                                }
-
-                                needGlossy =
-                                    (glossySampleLevel == 0) ||
-                                    (glossySampleLevel == 1 && halfSample) ||
-                                    (glossySampleLevel == 2 && quarterSample);
-                            }
-
-                            active3 = needWaterSun || needGlossy;
-                            if(!active3)
-                            {
-                                const float rrSpecDist = (cam.ssHybridParams.z >= 0.5f)
-                                    ? max(primaryHitDistance, 1.0)
-                                    : 65504.0;
-                                ptLandingRecords[linearIdx].d = vec4(0.0, 0.0, 0.0, rrSpecDist);
+                                const float pbr2Strength = evalPbr2ReflectionStrength(rf.x, f0MetalCode);
+                                glossySampleLevel = orionComputeGlossySampleLevel(
+                                    primaryHitDistance,
+                                    tierScale,
+                                    glossyFullResDist,
+                                    cam.giHalfParams.w > 0.5f,
+                                    wetPossible,
+                                    f0MetalCode,
+                                    max(dryRoughness, 0.05),
+                                    pbr2Strength);
+                                glossyCandidate = (glossySampleLevel < 3);
                             }
                         }
 
-                        // Slots 4 & 5: share computeRtLodDiffuseGiEnabled evaluation
                         const bool perfBandDisabled =
                             (cam.perfBandParams.z > 0.5f) &&
                             ((primaryHitDistance / 16.0) > max(1.0, cam.perfBandParams.x));
@@ -449,13 +449,50 @@ void main()
                                  pixelCoord.y == chosenPixel.y);
                         }
 
+                        bool giCandidate = false;
+                        float giLodWeight = 1.0;
                         if(needK2iBase || sharcChosen)
                         {
                             const bool rtLodGi =
-                                computeRtLodDiffuseGiEnabled(pixelCoord, primaryHitDistance);
-                            active4 = needK2iBase && rtLodGi;
+                                computeRtLodDiffuseGi(pixelCoord, primaryHitDistance, giLodWeight);
+                            giCandidate = needK2iBase && rtLodGi;
                             active5 = sharcChosen && rtLodGi;
                         }
+
+                        bool keepGlossy = false;
+                        float glossyWeightMul = 1.0;
+                        bool keepDiffuseGi = giCandidate;
+                        float giWeightMul = 1.0;
+                        orionBsdfLobeSelect(
+                            pixelCoord,
+                            cam.frameCount,
+                            dryRoughness,
+                            f0MetalCode,
+                            glossySampleLevel,
+                            halfSample,
+                            quarterSample,
+                            giLodWeight,
+                            vptSparseRadianceScaleCompact(),
+                            wetPossible,
+                            glossyCandidate,
+                            giCandidate,
+                            keepGlossy,
+                            glossyWeightMul,
+                            keepDiffuseGi,
+                            giWeightMul);
+
+                        if(mode3 != 0u)
+                        {
+                            active3 = needWaterSun || keepGlossy;
+                            if(!active3)
+                            {
+                                const float rrSpecDist = (cam.ssHybridParams.z >= 0.5f)
+                                    ? max(primaryHitDistance, 1.0)
+                                    : 65504.0;
+                                ptLandingRecords[linearIdx].d = vec4(0.0, 0.0, 0.0, rrSpecDist);
+                            }
+                        }
+                        active4 = keepDiffuseGi;
                     }
                 }
             }

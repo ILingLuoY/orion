@@ -296,13 +296,13 @@ float dhLodMaterial =
 // 用户不使用 voxy，因此这里把 voxy 分类整体关掉（默认 0）；要用 voxy 时把
 // VOXY_LOD_ENABLE 改回 1（或 -DVOXY_LOD_ENABLE=1 重编），voxy 判定随即恢复。
 #ifndef VOXY_LOD_ENABLE
-#define VOXY_LOD_ENABLE 0
+#define VOXY_LOD_ENABLE 1
 #endif
 
 bool isVoxyLod =
-    VOXY_LOD_ENABLE != 0 && !isDhLod && voxyLodMarker < -0.5 && materialId > 0.5;
+    VOXY_LOD_ENABLE != 0 && (instanceRole == LOD_ROLE_VOXY_LOD);
 bool isVoxyEmissive =
-    VOXY_LOD_ENABLE != 0 && !isDhLod && voxyLodMarker < -1.5 && materialId > 0.5;
+    isVoxyLod && (voxyLodMarker < -1.5);
 
 // VulkanCore expands byte-27 marker 23 into pad1=0.25.  Preserve this
 // terrain-only tag through the existing opaque payload field; 0.25 cannot
@@ -454,12 +454,14 @@ bool isRtWeatherRain =
             classifyAlbedo =
                 (isVoxyLod || isDhLod)
                     ? vec4(
-                        voxyLodAlbedo(
+                        voxyLodAlbedoTiled(
                             voxyMipShade,
                             texCoord,
                             vec2(v0.u, v0.v),
                             vec2(v1.u, v1.v),
                             vec2(v2.u, v2.v),
+                            rayOrigin + rayDirection * hitT,
+                            geoNormal,
                             voxyLodMip(pos0, pos1, geoNormal),
                             interpColor.rgb
                         ),
@@ -575,14 +577,32 @@ bool isRtWeatherRain =
         // 与下面 DH 分支的 dhIsLeaves 同源：远场 LOD 没有次表面通道，用高粗糙
         // 近似树叶的孔隙感。
         bool isVoxyLeaves = materialId > 3.5 && materialId < 4.5;
+        vec3 voxyHitPosition = rayOrigin + rayDirection * hitT;
         vec3 fixedNormal = dot(geoNormal, rayDirection) > 0.0
             ? -geoNormal : geoNormal;
-        vec3 voxyAlbedo = voxyLodAlbedo(
+        if(voxyWaterSurface)
+        {
+            WaterWaveSurface voxyWave =
+                evaluateWaterWaveSurface(
+                    voxyHitPosition.xz,
+                    voxyHitPosition.y
+                );
+            fixedNormal = dot(voxyWave.normal, geoNormal) < 0.0
+                ? -voxyWave.normal
+                : voxyWave.normal;
+            if(dot(fixedNormal, rayDirection) > 0.0)
+            {
+                fixedNormal = -fixedNormal;
+            }
+        }
+        vec3 voxyAlbedo = voxyLodAlbedoTiled(
             voxyMipShade,
             texCoord,
             vec2(v0.u, v0.v),
             vec2(v1.u, v1.v),
             vec2(v2.u, v2.v),
+            voxyHitPosition,
+            geoNormal,
             voxyLodMip(pos0, pos1, geoNormal),
             interpColor.rgb
         );
@@ -624,7 +644,8 @@ bool isRtWeatherRain =
     // 2026-11-19 rasterLod（挂载点⑤，原规格行号 :620-742）：rasterLod=true 时
     // DH 键已从 BLAS/TLAS/角色表结构性摘除（C++ 挂载点②③④），isDhLod 永远
     // 为 false ⇒ 本分支不可达，无需额外旗标位（本 TU 未声明相机 UBO）。远场
-    // 着色改由 dh_lod_raster.comp（顶点色直写）+ K1 mode=14 重打光承担；本段    // 公式（albedo/噪声/补偿/baked light）保留不动，供回退路线 B 复用。
+    // 着色改由 dh_lod_raster.comp（顶点色直写）+ K1 mode=14 重打光承担；本段
+    // 公式（albedo/噪声/补偿/baked light）保留不动，供回退路线 B 复用。
     // 旗标关闭时行为与改前逐位一致。
     //
     // 这是"读 DH 数据 → 自己网格化 → 进 TLAS"这条统一路径的入口：远场几何命中后
@@ -879,10 +900,14 @@ bool isRtWeatherRain =
             getRayPurpose(payload.state), RT_HIT_OPAQUE,
             RT_WATER_NONE, false, false, 0u
         );
-        if(instanceRole == LOD_ROLE_HAND)
-        {
-            payload.state |= RT_STATE_HAND_BIT;
-        }
+        if(instanceRole == LOD_ROLE_HAND)
+
+        {
+
+            payload.state |= RT_STATE_HAND_BIT;
+
+        }
+
         // Materials: a metal takes its F0 from the albedo, exactly like the block
         // path's LabPBR decode does for codes >= 230, so the armour texture's own
         // colour tints the reflection (grey iron, yellow gold, orange copper).
@@ -1288,8 +1313,11 @@ float pbrLod =
 const float secondaryMipBias =
     uintBitsToFloat(cam.visQueryAb.w);
 
+const bool isExactGlassReceiverRay =
+    (payload.state & (1u << 22u)) != 0u;
+
 const bool isDiffuseGiRay =
-    (payload.state & (1u << 19u)) != 0u;
+    ((payload.state & (1u << 19u)) != 0u) && !isExactGlassReceiverRay;
 const float effectiveSecondaryMipBias =
     isDiffuseGiRay
         ? max(secondaryMipBias, 1.0)
@@ -1297,7 +1325,8 @@ const float effectiveSecondaryMipBias =
 
 if(
     effectiveSecondaryMipBias > 0.0 &&
-    getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY
+    getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY &&
+    !isExactGlassReceiverRay
 )
 {
     pbrLod =
@@ -1343,11 +1372,44 @@ if(cam.perfBandParams.w > 0.5 && hitT > cam.perfBandParams.w)
         min((hitT - cam.perfBandParams.w) * (1.0 / 32.0), 3.0);
 }
 
+float secondaryRayConeLod = 0.0;
+#ifndef ORION_RAY_CONE_LOD
+#define ORION_RAY_CONE_LOD 1
+#endif
+#if ORION_RAY_CONE_LOD
+{
+    const uint rayPurposeForCone = getRayPurpose(payload.state);
+    const bool secondaryConeEligible =
+        (rayPurposeForCone != RT_PURPOSE_PRIMARY_SKY) &&
+        (rayPurposeForCone != RT_PURPOSE_WATER_MEDIUM) &&
+        (rayPurposeForCone != RT_PURPOSE_PASSTHROUGH) &&
+        !isExactGlassReceiverRay;
+    if(secondaryConeEligible)
+    {
+        float coneSpread = float((payload.state >> 24u) & 0xFFu) * (0.35 / 255.0);
+        if(isDiffuseGiRay)
+        {
+            coneSpread = max(coneSpread, 0.25);
+        }
+        if(coneSpread > 1.0e-4)
+        {
+            const float coneWorldFootprint =
+                max(hitT, 1.0e-3) * coneSpread / max(pbrNoV, 0.2);
+            secondaryRayConeLod = clamp(
+                log2(max(coneWorldFootprint / pbrTexelWorld, 1.0e-4)),
+                0.0,
+                pbrMaxLod);
+            pbrLod = max(pbrLod, secondaryRayConeLod);
+        }
+    }
+}
+#endif
+
 pbrLod = min(pbrLod + matTexFarMipBias, pbrMaxLod);
 
-// albedo 原本恒 lod 0（精确纹素），只吃远场坡道与漫反射 GI Mip 偏置；同样夹在 pbrMaxLod。
+// albedo 原本恒 lod 0（精确纹素），只吃远场坡道、漫反射 GI Mip 偏置与次级 Ray Cone LOD；同样夹在 pbrMaxLod。
 const float giAlbedoMipBias = isDiffuseGiRay ? effectiveSecondaryMipBias : 0.0;
-const float matTexAlbedoLod = min(max(matTexFarMipBias, giAlbedoMipBias), pbrMaxLod);
+const float matTexAlbedoLod = min(max(max(matTexFarMipBias, giAlbedoMipBias), secondaryRayConeLod), pbrMaxLod);
 
 // 2026-11-26 (Batch V, Bug 1a): mip-aware safe UV inset for textureLod sampling on high-res packs (e.g. rt1).
 // Mip 0 half-texel inset (safeMin/safeMax) still serves POM traversal and mip-0 emissive texelFetch.
@@ -1442,7 +1504,8 @@ bool isWaterMediumTransport =
 // generic glass.  It reaches the same opaque receiver class as water, but
 // does not alter its POM/normal path.
 bool isTransparentReceiverTransport =
-    getRayPurpose(payload.state) == RT_PURPOSE_PASSTHROUGH;
+    (getRayPurpose(payload.state) == RT_PURPOSE_PASSTHROUGH) ||
+    isExactGlassReceiverRay;
 
 
 vec4 baseNormalSample =
@@ -1846,83 +1909,51 @@ if(!isWaterMaterial)
     }
 }
 // =====================================================
-// LabPBR emissive mask
+// LabPBR emissive mask (inverted linear emission)
 //
-// IMPORTANT:
-// _s.a contains the special value 255 = non-emissive.
+// `specularAtlas.a` is converted on upload to inverted linear emission:
+//   255 (1.0) = 0% emission (preserves lossless BC7 Mode 1 for non-emissive blocks)
+//   0   (0.0) = 100% emission (affine-linear: mip averaging conserves energy
+//               without any 255/254 cliff).
 //
-// Therefore alpha MUST NOT use filtered textureLod sampling.
-// Linear interpolation around 255 would create values below
-// 255 and falsely turn non-emissive texels into emitters.
-//
-// Use the exact texel corresponding to the already POM-wrapped
-// and atlas-safe pbrTexCoord.
+// At close range (pbrLod < 1.0), blend smoothly from exact mip-0 texelFetch to
+// filtered mip emission; at distance (pbrLod >= 1.0), use filtered mip emission
+// directly so sparse emissive details do not vanish or alias.
 // =====================================================
 
-ivec2 specularSize =
-    textureSize(
-        specularAtlas,
-        0
-    );
+float emission = 0.0;
 
-
-vec2 emissiveUV =
-    clamp(
-        pbrTexCoord,
-        safeMin,
-        safeMax
-    );
-
-
-ivec2 emissiveTexel =
-    ivec2(
-        clamp(
-            floor(
-                emissiveUV *
-                vec2(specularSize)
-            ),
-            vec2(0.0),
-            vec2(specularSize) -
-            vec2(1.0)
-        )
-    );
-
-
-float emissiveAlpha =
-    1.0;
-
-
-if(!isWaterMaterial)
+if(!isWaterMaterial && cam.perfAblationStage.x != 21u)
 {
-    // 2026-10-29 消融档 21「noEmissive」：第 5 次图集读取的价格。
-    // 它和档 20 读的是同一张 specularAtlas，但一个要线性过滤、一个要精确纹素
-    // （_s.a 的 255 = 非自发光，过滤会造出假发光）⇒ 两者无法合并，必须分开量。
-    if(cam.perfAblationStage.x == 21u)
+    const float filteredEmission = clamp(1.0 - specularSample.a, 0.0, 1.0);
+    if(cam.perfAblationStage.x != 33u && specularSample.a >= 1.0)
     {
-        emissiveAlpha = 1.0;
+        emission = 0.0;
     }
-    else if(cam.perfAblationStage.x != 33u &&
-            specularSample.a >= 1.0)
+    else if(cam.perfAblationStage.x != 33u && pbrLod >= 1.0)
     {
-        // 2026-10-30：无损跳过那次 texelFetch。
-        //
-        // specularSample 是 textureLod(specularAtlas, pbrTexCoord, pbrLod) 的双线性结果。
-        // 权重和为 1、每项 <= 1 ⇒ 若结果精确等于 1.0，则参与加权的 4 个纹素**必然全是 1.0**
-        // ⇒ emissiveTexel（就在这个 UV 上）那一个也必然是 255 = 非自发光 ⇒ emissive = 1.0。
-        //
-        // 非发光方块占绝大多数，所以多数命中都会走这一支；观感逐位不变。
-        // 米字：mip（含默认的次级 mip+2）下采样对全 255 区域仍是精确 1.0，判据依然成立。
-        // 回退：消融档 33（emissiveFetch）强制走下面的 texelFetch。
-        emissiveAlpha = 1.0;
+        emission = filteredEmission;
     }
     else
     {
-        emissiveAlpha =
-            texelFetch(
-                specularAtlas,
-                emissiveTexel,
-                0
-            ).a;
+        ivec2 specularSize = textureSize(specularAtlas, 0);
+        vec2 emissiveUV = clamp(pbrTexCoord, safeMin, safeMax);
+        ivec2 emissiveTexel = ivec2(
+            clamp(
+                floor(emissiveUV * vec2(specularSize)),
+                vec2(0.0),
+                vec2(specularSize) - vec2(1.0)
+            )
+        );
+        const float exactEmission = clamp(
+            1.0 - texelFetch(specularAtlas, emissiveTexel, 0).a,
+            0.0,
+            1.0
+        );
+        const float filterBlend = (cam.perfAblationStage.x == 33u)
+            ? 0.0
+            : smoothstep(0.25, 1.0, pbrLod);
+        emission = mix(exactEmission, filteredEmission, filterBlend);
     }
 }
 // R : perceptual smoothness -> linear roughness
@@ -2002,24 +2033,7 @@ else
 }
 
 
-// A : emissive
-// 254 = 100%
-// 255 = ignored / no emissive
-int emissiveCode =
-    int(
-        round(
-            emissiveAlpha * 255.0
-        )
-    );
-
-float emission =
-    emissiveCode >= 255
-        ? 0.0
-        : clamp(
-            float(emissiveCode) / 254.0,
-            0.0,
-            1.0
-        );
+// A : emissive decoded above from inverted-linear specularAtlas.a
 payload.hitDistance = hitT;
 payload.parallaxRayTravel =
     parallaxHit.valid
@@ -2320,44 +2334,64 @@ if(isParticleMaterial)
 {
     payload.state |= RT_STATE_PARTICLE_BIT;
 }
-if(instanceRole == LOD_ROLE_HAND)
-{
-    payload.state |= RT_STATE_HAND_BIT;
-}
+if(instanceRole == LOD_ROLE_HAND)
+
+{
+
+    payload.state |= RT_STATE_HAND_BIT;
+
+}
+
 
 // =====================================================
 // 2026-10-05 宏观材质变化（#35）：低频值噪声（9 格格点，XZ + 高度偏移）
-// 缓慢调制 albedo 亮度（±6%）与粗糙度（±0.08）—— 大面积墙面出现缓慢
-// 变化的色差与粗糙度差，打破"一整面墙一个颜色"的均质感。
-// 纯 ALU（8 hash + 双线性），无纹理读、无 trace。Y 参与第三轴避免上下
-// 完全同图案。粗粒度噪声只动观感不动能量守恒（乘性 ±6%）。
-// 回退：GI_MACRO_VARIATION 置 0 逐位旧档。
+// 2026-12-01 默认关闭（GI_MACRO_VARIATION=0）：
+//   1) 原 float32 `sin(macroCell.x * 127.1 + macroCell.y * 311.7 + ...) * 43758.5453`
+//      因浮点结合律误差导致相邻 9x9 格点边界出现 0.1~0.8 的阶跃跳变；
+//   2) `payload.albedoPacked` 已在前面打包完成，导致 albedoColor 调制实际为死写，
+//      跳变只作用在 `payload.roughness` 上，在粗糙高光反射下形成明显 9x9 块状接缝；
+//   3) 无条件扰动也会破坏 LabPBR `_s.png` 预设粗糙度与纯镜面/水/玻璃。
+// 若需通过 `-DGI_MACRO_VARIATION=1` 启用，下面已改为精确整数格点哈希 + 材质/镜面守卫。
 // =====================================================
 #ifndef GI_MACRO_VARIATION
-#define GI_MACRO_VARIATION 1
+#define GI_MACRO_VARIATION 0
 #endif
 #if GI_MACRO_VARIATION
+if(!t12IsWater && !t12IsGlass && !isEntityMaterial && !isParticleMaterial && roughness >= 0.08)
 {
-    vec3 macroHitPos =
-        rayOrigin + rayDirection * hitT;
-    vec2 macroP = macroHitPos.xz * (1.0 / 9.0) +
-        vec2(macroHitPos.y * (1.0 / 23.0));
-    vec2 macroCell = floor(macroP);
+    const vec3 macroHitPos = rayOrigin + rayDirection * hitT;
+    const vec2 macroP = macroHitPos.xz * (1.0 / 9.0) + vec2(macroHitPos.y * (1.0 / 23.0));
+    const ivec2 macroCell = ivec2(floor(macroP));
     vec2 macroF = fract(macroP);
-    macroF = macroF * macroF * (3.0 - 2.0 * macroF);
-    float macroHashX = macroCell.x * 127.1 + macroCell.y * 311.7;
-    float macroN00 = fract(sin(macroHashX) * 43758.5453);
-    float macroN10 = fract(sin(macroHashX + 127.1) * 43758.5453);
-    float macroN01 = fract(sin(macroHashX + 311.7) * 43758.5453);
-    float macroN11 = fract(sin(macroHashX + 438.8) * 43758.5453);
-    float macroNoise = mix(
-        mix(macroN00, macroN10, macroF.x),
-        mix(macroN01, macroN11, macroF.x),
+    macroF = macroF * macroF * macroF * (macroF * (macroF * 6.0 - 15.0) + 10.0);
+
+    const uvec2 c00 = uvec2(macroCell);
+    const uvec2 c10 = uvec2(macroCell + ivec2(1, 0));
+    const uvec2 c01 = uvec2(macroCell + ivec2(0, 1));
+    const uvec2 c11 = uvec2(macroCell + ivec2(1, 1));
+
+    uint h00 = (c00.x * 1597334677u) ^ (c00.y * 3812015801u);
+    h00 ^= h00 >> 16u; h00 *= 0x7feb352du; h00 ^= h00 >> 15u; h00 *= 0x846ca68bu; h00 ^= h00 >> 16u;
+    uint h10 = (c10.x * 1597334677u) ^ (c10.y * 3812015801u);
+    h10 ^= h10 >> 16u; h10 *= 0x7feb352du; h10 ^= h10 >> 15u; h10 *= 0x846ca68bu; h10 ^= h10 >> 16u;
+    uint h01 = (c01.x * 1597334677u) ^ (c01.y * 3812015801u);
+    h01 ^= h01 >> 16u; h01 *= 0x7feb352du; h01 ^= h01 >> 15u; h01 *= 0x846ca68bu; h01 ^= h01 >> 16u;
+    uint h11 = (c11.x * 1597334677u) ^ (c11.y * 3812015801u);
+    h11 ^= h11 >> 16u; h11 *= 0x7feb352du; h11 ^= h11 >> 15u; h11 *= 0x846ca68bu; h11 ^= h11 >> 16u;
+
+    const float inv24 = 1.0 / 16777216.0;
+    const float macroNoise = mix(
+        mix(float(h00 >> 8u) * inv24, float(h10 >> 8u) * inv24, macroF.x),
+        mix(float(h01 >> 8u) * inv24, float(h11 >> 8u) * inv24, macroF.x),
         macroF.y);
-    albedoColor *= 1.0 + (macroNoise - 0.5) * 0.12;
-    roughness = clamp(roughness + (macroNoise - 0.5) * 0.16, 0.0, 1.0);
+    roughness = clamp(roughness + (macroNoise - 0.5) * 0.16, 0.08, 1.0);
 }
 #endif
+
+if(!t12IsWater && !t12IsGlass && !isEntityMaterial && !isParticleMaterial && hasNormalData)
+{
+    payload.state |= (1u << 23u) | ((uint(clamp(materialCode, 0, 255)) & 0xFFu) << 24u);
+}
 
 payload.roughness =
     roughness;

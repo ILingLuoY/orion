@@ -588,7 +588,8 @@ def run(stages, windows_per_arm, extra_env, tag, kill_on_timeout, timeout_min, d
     # 把 JVM 侧各原生类别（Arena/Internal/Thread/Code/GC/Other...）一次看全，从而把
     # "JVM 内"与"第三方原生模块（nrd.dll / nvngx_dlss*.dll 在自己模块内分配）"分开。
     # JAVA_TOOL_OPTIONS 由任何 JVM 启动时读取，所以不必改 gradle 的 runs 配置。
-    env["JAVA_TOOL_OPTIONS"] = "-XX:NativeMemoryTracking=summary"
+    if os.environ.get("ORION_ENABLE_NMT") == "1":
+        env["JAVA_TOOL_OPTIONS"] = "-XX:NativeMemoryTracking=summary"
     env["ORION_PERF_TIMESTAMPS"] = "1"
     env["ORION_PERF_ABLATION"] = ("1" if stages == "sweep"
                                      else "alt:" + ",".join(str(s) for s in stages))

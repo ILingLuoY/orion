@@ -81,14 +81,15 @@ public final class TerrainTakeover {
 
     private static int parseLevel(final String raw) {
         if (raw == null || raw.isBlank()) {
-            // Batch Y: default to Variant B (LEVEL=1, EXTRACT_SKIP=false) which preserves
-            // vanilla CPU bookkeeping/uniforms/locks while cancelling wasted GPU terrain draws.
-            return 1;
+            // Batch AL: default to Variant B' with LEVEL=2 (preserves vanilla section
+            // extractSectionDrawGroups bookkeeping/locks and Sampler0 atlas hijacking, while
+            // cancelling both wasted terrain draws and main-pass FeaturePreparedFrame raster).
+            return 2;
         }
         try {
             return Math.max(0, Math.min(2, Integer.parseInt(raw.trim())));
         } catch (final NumberFormatException ignored) {
-            return 1;
+            return 2;
         }
     }
 
@@ -139,8 +140,28 @@ public final class TerrainTakeover {
      * 被跳过的 {@code PreparedFrame.execute*} 全部是纯光栅录制，它们的结果都落在
      * main render target 的颜色上，而那张图随后会被 RT 整屏覆盖。
      */
+    /**
+     * 是否处于 {@code LevelRenderer.render} 的调用窗口内。
+     *
+     * <p>{@code FeatureRenderDispatcher.PreparedFrame} 不是世界帧专用：GUI 的物品图集烘焙
+     * （{@code GuiItemAtlas}）、PIP 预览（{@code PictureInPictureRenderer}）、手持物与屏幕特效
+     * （{@code GameRenderer} 的 {@code handAndScreenSubmitNodeStorage}）都会各自
+     * {@code prepareFrame} 后调同一批 {@code executeSolid/executeTranslucent}。
+     * 只在“RT 出图了”这一个条件下取消，会把它们的光栅一起抹掉 —— 物品栏图标空白
+     * 就是这个原因（图集烘焙在 GUI 阶段、RT 已出图 ⇒ 整张图集是空的）。
+     */
+    private static volatile boolean levelPassActive;
+
+    public static void beginLevelPass() {
+        levelPassActive = true;
+    }
+
+    public static void endLevelPass() {
+        levelPassActive = false;
+    }
+
     public static boolean skipFeatureRaster() {
-        return LEVEL >= 2 && active();
+        return LEVEL >= 2 && levelPassActive && active();
     }
 
     /**

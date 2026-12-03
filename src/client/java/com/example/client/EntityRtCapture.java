@@ -65,6 +65,101 @@ public final class EntityRtCapture {
     private static final int MATERIAL_CLASS_UNCUTOUT = 7;
     private static final int[] frameTextureClasses = new int[MAX_TEXTURE_SLOTS];
     private static int captureFrameSerial;
+    private static boolean frameFirstPerson;
+    private static int frameLocalPlayerId = -1;
+    private static final int RENDER_TYPE_META_CAP = 512;
+
+    private static final class RenderTypeMeta {
+        final String typeName;
+        final Identifier sampler0;
+        final Identifier customTexture;
+        final String customDropReason;
+        final boolean endPortal;
+        final boolean bannerPattern;
+        final boolean destroyOverlay;
+        final boolean atlasMaterial;
+        final boolean emissive;
+        final boolean mapGeometry;
+
+        RenderTypeMeta(
+                String typeName,
+                Identifier sampler0,
+                Identifier customTexture,
+                String customDropReason,
+                boolean endPortal,
+                boolean bannerPattern,
+                boolean destroyOverlay,
+                boolean atlasMaterial,
+                boolean emissive,
+                boolean mapGeometry) {
+            this.typeName = typeName;
+            this.sampler0 = sampler0;
+            this.customTexture = customTexture;
+            this.customDropReason = customDropReason;
+            this.endPortal = endPortal;
+            this.bannerPattern = bannerPattern;
+            this.destroyOverlay = destroyOverlay;
+            this.atlasMaterial = atlasMaterial;
+            this.emissive = emissive;
+            this.mapGeometry = mapGeometry;
+        }
+    }
+
+    private static final IdentityHashMap<RenderType, RenderTypeMeta> RENDER_TYPE_META_CACHE =
+            new IdentityHashMap<>(128);
+
+    private static RenderTypeMeta getRenderTypeMeta(RenderType renderType) {
+        RenderTypeMeta meta = RENDER_TYPE_META_CACHE.get(renderType);
+        if (meta != null) {
+            return meta;
+        }
+        final String typeName = renderTypeName(renderType);
+        final Identifier sampler0 = resolveSampler(renderType, "Sampler0");
+        final boolean bannerPattern = isBannerPatternUncached(renderType);
+        String dropReason = null;
+        final boolean endPortal = typeName != null && typeName.contains("end_portal");
+        Identifier texture = null;
+        boolean destroyOverlay = false;
+        boolean atlasMaterial = false;
+        boolean emissive = false;
+        boolean mapGeometry = false;
+
+        if (typeName != null && typeName.contains("shadow")) {
+            dropReason = "drop:shadow";
+        } else if (isScreenOverlayRenderType(typeName)) {
+            dropReason = "drop:screen_overlay";
+        } else {
+            texture = endPortal ? resolveSampler(renderType, "Sampler1") : null;
+            if (texture == null) {
+                texture = sampler0;
+            }
+            if (texture == null) {
+                dropReason = "drop:no_texture";
+            } else {
+                destroyOverlay = isBlockDestroyOverlayTexture(texture);
+                if (destroyOverlay && texture.getPath().contains(DESTROY_OVERLAY_OIT_MARKER)) {
+                    texture = Identifier.fromNamespaceAndPath(
+                            texture.getNamespace(),
+                            texture.getPath().replace(DESTROY_OVERLAY_OIT_MARKER, DESTROY_OVERLAY_MARKER));
+                }
+                atlasMaterial = BLOCKS_ATLAS_TEXTURE.equals(texture);
+                if (isEnchantedGlintTexture(texture)) {
+                    dropReason = "drop:enchanted_glint";
+                } else {
+                    emissive = endPortal || isEmissiveGeometry(texture);
+                    mapGeometry = isMapGeometry(texture);
+                }
+            }
+        }
+        meta = new RenderTypeMeta(
+                typeName, sampler0, texture, dropReason,
+                endPortal, bannerPattern, destroyOverlay, atlasMaterial, emissive, mapGeometry);
+        if (RENDER_TYPE_META_CACHE.size() >= RENDER_TYPE_META_CAP) {
+            RENDER_TYPE_META_CACHE.clear();
+        }
+        RENDER_TYPE_META_CACHE.put(renderType, meta);
+        return meta;
+    }
     private static final int SLOT_EVICTION_GRACE_FRAMES = 3;
     // 2026-11-15：层间距对齐 Caustica 的 ORDER_OFFSET = 2e-4（原 0.002 会让 16 层图案悬空 3cm）。
     private static final float ENTITY_COPLANAR_LAYER_STEP = 2.0e-4f;
@@ -319,6 +414,20 @@ public final class EntityRtCapture {
         com.example.client.cull.EntityVisibilityCuller.tick();
         if (activeBatch.get() != null) throw new IllegalStateException("Entity model capture leaked across frames");
         ++captureFrameSerial;
+        // 2026-11-29：世界切换后，原生会在**旧世界释放之后的某个帧首**把实体与粒子的
+        // 贴图绑定表整体清成 NULL（Frame.cpp 的 g_worldResetPendingDescriptorSync、
+        // Textures.cpp 的 atlas reload）。而 Java 侧的 slotTexturePublished 仍记着
+        // “已发布”，于是后续帧不会再调 publishTexture ⇒ 所有实体和粒子去采样一个
+        // 空绑定 ⇒ 玩家皮肤/手持物/粒子整片错乱，且不会自愈。
+        // 世界切换后若干帧内强制作废 Java 缓存，保证至少有一次发布落在原生清空之后。
+        if (textureRepublishFrames > 0) {
+            --textureRepublishFrames;
+            invalidateTextureCache();
+            com.example.client.ParticleRtCapture.invalidateTextureCache();
+        }
+        final Minecraft mc = Minecraft.getInstance();
+        frameFirstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
+        frameLocalPlayerId = (mc != null && mc.player != null) ? mc.player.getId() : -1;
         entityFrameOpen = true;
         handCaptureWindow = false;
         textBatchSlot = 0;
@@ -327,7 +436,10 @@ public final class EntityRtCapture {
         pendingCustomItemKey = null;
         bannerPatternLayerRanks.clear();
         frameOwnerRecords.clear();
-        frameHistoryOrdinals.clear();
+        for (int i = 0; i < activeOrdinalSlots.size(); ++i) {
+            activeOrdinalSlots.get(i).count = 0;
+        }
+        activeOrdinalSlots.clear();
         handBatchOrdinals.clear();
         // 上一帧若在某条短格式顶点中途结束（异常/取消），残留的 pending 会串到本帧的批次里。
         cancelShortVertex();
@@ -533,8 +645,48 @@ public final class EntityRtCapture {
      * lightweight handle de-duplication state. The numeric handle may be
      * reused by Vulkan, so comparing it across reloads is not valid.
      */
-    public static void invalidateTextureCache() {
-        frameTextureSlotCount = 0;
+    /** 世界切换后还要强制作废几帧的贴图缓存，见 {@link #beginFrame()}。 */
+    private static int textureRepublishFrames;
+
+    /**
+     * 第一人称“合成自身代理”开关：默认关闭（{@code -Dorion.selfProxy=1} 可开）。
+     * 该代理按相机相对坐标提交完整的本地玩家模型，本身就是“屏幕前乱飞”的来源。
+     */
+    public static final boolean SELF_PROXY_ENABLED = !"0".equals(System.getProperty("orion.selfProxy"));
+
+    /** 隔离收集器：吞掉一切提交，防止代理泄漏进原版光栅/ENTITY 实例。 */
+    public static net.minecraft.client.renderer.SubmitNodeCollector isolatedNullCollector() {
+        return ISOLATED_COLLECTOR;
+    }
+
+    private static final net.minecraft.client.renderer.SubmitNodeCollector ISOLATED_COLLECTOR = createIsolated();
+
+    private static net.minecraft.client.renderer.SubmitNodeCollector createIsolated() {
+        final Object[] self = new Object[1];
+        self[0] = java.lang.reflect.Proxy.newProxyInstance(
+                EntityRtCapture.class.getClassLoader(),
+                new Class<?>[] {net.minecraft.client.renderer.SubmitNodeCollector.class},
+                (proxy, method, args) -> {
+                    Class<?> rt = method.getReturnType();
+                    if (rt.isInstance(proxy)) {
+                        return proxy;
+                    }
+                    if (rt == boolean.class) return false;
+                    if (rt == int.class) return 0;
+                    if (rt == float.class) return 0f;
+                    if (rt == long.class) return 0L;
+                    if (rt == double.class) return 0d;
+                    return null;
+                });
+        return (net.minecraft.client.renderer.SubmitNodeCollector) self[0];
+    }
+
+    /** 世界切换/重载后调用：未来若干帧内强制重新发布实体与粒子贴图。 */
+    public static void armTextureRepublish(int frames) {
+        textureRepublishFrames = Math.max(textureRepublishFrames, frames);
+    }
+
+    public static void invalidateTextureCache() {        frameTextureSlotCount = 0;
         Arrays.fill(frameTextureSlots, null);
         Arrays.fill(frameTextureLabels, null);
         Arrays.fill(slotLastSeenFrame, -1);
@@ -547,6 +699,7 @@ public final class EntityRtCapture {
         Arrays.fill(publishedEntitySpecularViews, 0L);
         Arrays.fill(publishedEntitySpecularSamplers, 0L);
         Arrays.fill(entityPbrSettled, false);
+        RENDER_TYPE_META_CACHE.clear();
     }
 
     public static void beginModel(ModelFeatureRenderer.Submit<?> submit) {
@@ -585,10 +738,9 @@ public final class EntityRtCapture {
         if (handPhase) return false;
         if (localPlayerProxyStates.contains(submit.state())) return true;
         if (!localPlayerProxyAvatarPending) return false;
-        var player = Minecraft.getInstance().player;
-        boolean idHit = player != null
+        boolean idHit = frameLocalPlayerId >= 0
                 && submit.state() instanceof AvatarRenderState avatarState
-                && avatarState.id == player.getId();
+                && avatarState.id == frameLocalPlayerId;
         if (isDiagnosticFrame() && idHit) {
             System.err.println("[RTX-PROXY] proxy recognized via id fallback (state copy)");
         }
@@ -634,6 +786,10 @@ public final class EntityRtCapture {
         beginModel(submit, true);
         ActiveBatch batch = activeBatch.get();
         if (batch == null) return;
+        // 2026-11-28：renderModelToCaptureConsumer 现在自己用 submit.uvMapping() wrap
+        // 顶点 consumer（等价于原版 renderModel 的行为），这里必须清掉，否则一旦
+        // UV_REMAP_ENABLED 打开就会压两遍。
+        batch.uvMapping = null;
 
         CapturingVertexConsumer captureConsumer = batch.captureConsumer();
         try {
@@ -650,9 +806,16 @@ public final class EntityRtCapture {
             VertexConsumer captureConsumer) {
         Model<? super S> model = submit.model();
         model.setupAnim(submit.state());
+        // 2026-11-28：这里直接调 renderToBuffer，绕过了
+        // ModelFeatureRenderer.renderModel 里那一步 uvMapping().wrap(consumer)。
+        // 拿到的 u/v 还是模型部件的局部 0..1 坐标，不 wrap 就等于让每个部件都去
+        // 采样整张贴图 ⇒ 玩家模型整片色块错乱（头/躯干/四肢各显示一次全图）。
+        final VertexConsumer wrapped = submit.uvMapping() == null
+                ? captureConsumer
+                : submit.uvMapping().wrap(captureConsumer);
         model.renderToBuffer(
                 poseStack,
-                captureConsumer,
+                wrapped,
                 submit.lightCoords(),
                 submit.overlayCoords(),
                 submit.tintedColor()
@@ -727,10 +890,48 @@ public final class EntityRtCapture {
         }
     }
 
-    /** 本帧「实体记录 → (model, renderType) → 已提交次数」，与 frameOwnerRecords 同生命周期。 */
+    private static class ModelRenderPair {
+        Model<?> model;
+        RenderType renderType;
+
+        ModelRenderPair(Model<?> model, RenderType renderType) {
+            this.model = model;
+            this.renderType = renderType;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof ModelRenderPair other)) return false;
+            return java.util.Objects.equals(model, other.model)
+                    && java.util.Objects.equals(renderType, other.renderType);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * java.util.Objects.hashCode(model) + java.util.Objects.hashCode(renderType);
+        }
+    }
+
+    private static final class OrdinalSlot {
+        int count;
+        final java.util.ArrayList<ModelBatchKey> cachedKeys = new java.util.ArrayList<>(2);
+
+        ModelBatchKey keyForOrdinal(Model<?> model, RenderType renderType, int ordinal) {
+            while (cachedKeys.size() <= ordinal) {
+                cachedKeys.add(new ModelBatchKey(model, renderType, cachedKeys.size()));
+            }
+            return cachedKeys.get(ordinal);
+        }
+    }
+
+    /** 本帧「实体记录 → (model, renderType) → 可复用序号槽」，避免逐帧分配 Map/Key/int[]。 */
     private static final java.util.IdentityHashMap<
-            double[], java.util.HashMap<ModelBatchKey, int[]>>
+            double[], java.util.HashMap<ModelRenderPair, OrdinalSlot>>
             frameHistoryOrdinals = new java.util.IdentityHashMap<>();
+    private static final java.util.ArrayList<OrdinalSlot> activeOrdinalSlots =
+            new java.util.ArrayList<>(128);
+    private static final ModelRenderPair reusablePairLookup = new ModelRenderPair(null, null);
 
     /** 一条 (模型, RenderType) 批次的上一帧顶点位置（相机相对，与顶点缓冲同序）。 */
     private static final class VertexHistory {
@@ -1002,13 +1203,20 @@ public final class EntityRtCapture {
             return;
         }
         batch.vertexHistory = history;
-        final java.util.HashMap<ModelBatchKey, int[]> ordinals =
+        final java.util.HashMap<ModelRenderPair, OrdinalSlot> ordinals =
                 frameHistoryOrdinals.computeIfAbsent(record, key -> new java.util.HashMap<>());
-        final int[] counter = ordinals.computeIfAbsent(
-                new ModelBatchKey(submit.model(), submit.renderType()), key -> new int[1]);
+        reusablePairLookup.model = submit.model();
+        reusablePairLookup.renderType = submit.renderType();
+        OrdinalSlot slot = ordinals.get(reusablePairLookup);
+        if (slot == null) {
+            slot = new OrdinalSlot();
+            ordinals.put(new ModelRenderPair(submit.model(), submit.renderType()), slot);
+        }
+        if (slot.count == 0) {
+            activeOrdinalSlots.add(slot);
+        }
         // 同一实体本帧的第 N 次同 key 提交 → 历史条目 N，逐帧稳定对应。
-        batch.vertexHistoryKey =
-                new ModelBatchKey(submit.model(), submit.renderType(), counter[0]++);
+        batch.vertexHistoryKey = slot.keyForOrdinal(submit.model(), submit.renderType(), slot.count++);
     }
 
     /** 清掉太久没被匹配到的记录（以及随之变空的类型）。 */
@@ -1028,6 +1236,7 @@ public final class EntityRtCapture {
                     trackers.remove(index);
                     // 顶点位置历史与记录同生命周期，否则表会随实体消失一直涨。
                     entityVertexHistories.remove(record);
+                    frameHistoryOrdinals.remove(record);
                 }
             }
 
@@ -1041,9 +1250,18 @@ public final class EntityRtCapture {
             ModelFeatureRenderer.Submit<?> submit,
             boolean localPlayerProxy) {
         if (!CAPTURE_ENABLED) return;
+        // 2026-11-28：帧已收起时不再捕获。
+        // GUI 物品图集烘焙（GuiItemAtlas）、PIP 预览、第一人称手、屏幕特效都会各自
+        // prepareFrame 后走同一条 Item/Model 捕获路径，但它们全都在
+        // LevelRenderer.render 之外 —— 原生 uploadEntityBatch 会直接丢掉这些顶点。
+        // 之前照样捕获的副作用是：在**帧外**反复调用 slotFor/publishTexture，把 GUI
+        // 里几百张物品贴图灌进只有 127 格的实体贴图槽表，触发淘汰，把玩家皮肤、
+        // 粒子图集这类常驻贴图的槽位抢走 ⇒ 玩家/粒子贴图整片错乱。
+        if (!entityFrameOpen) return;
         ++modelSubmitCount;
         if (activeBatch.get() != null) throw new IllegalStateException("Nested entity model capture");
-        Identifier texture = resolveSampler0(submit.renderType());
+        final RenderTypeMeta meta = getRenderTypeMeta(submit.renderType());
+        Identifier texture = meta.sampler0;
         if (isEnchantedGlintTexture(texture)) {
             return;
         }
@@ -1066,10 +1284,9 @@ public final class EntityRtCapture {
         }
         if (isDiagnosticFrame()
                 && submit.state() instanceof AvatarRenderState avatarState) {
-            var player = Minecraft.getInstance().player;
-            if (player != null && avatarState.id == player.getId()) {
+            if (frameLocalPlayerId >= 0 && avatarState.id == frameLocalPlayerId) {
                 System.err.println("[RTX-PROXY] ordinary path saw local player, firstPerson="
-                        + Minecraft.getInstance().options.getCameraType().isFirstPerson()
+                        + frameFirstPerson
                         + ", textureNull=" + (texture == null) + ", slot=" + textureSlot);
             }
         }
@@ -1078,10 +1295,9 @@ public final class EntityRtCapture {
             batch.diagHand = handBatch;
             boolean thirdPersonPlayer = false;
             if (!localPlayerProxy && !handBatch
-                    && !Minecraft.getInstance().options.getCameraType().isFirstPerson()
+                    && !frameFirstPerson
                     && submit.state() instanceof AvatarRenderState avatarState) {
-                var player = Minecraft.getInstance().player;
-                thirdPersonPlayer = (player != null && avatarState.id == player.getId());
+                thirdPersonPlayer = (frameLocalPlayerId >= 0 && avatarState.id == frameLocalPlayerId);
             }
             batch.thirdPersonLocalPlayer = thirdPersonPlayer;
             // 2026-11-04：见 ActivaBatch.uvMapping 处的说明。
@@ -1089,11 +1305,11 @@ public final class EntityRtCapture {
             // 2026-11-15：旗帜图案层按 Caustica 的 order 递增层序（不再是固定 +2）。
             // 同一面旗帜的底布（非 banner_pattern）为 0，底色层为 1，其后每层 +1；
             // batching 会把每层拆成独立批次，所以 rank 必须跨批次累积（见 nextBannerLayerRank）。
-            final boolean bannerPattern = isBannerPattern(submit.renderType());
+            final boolean bannerPattern = meta.bannerPattern;
             batch.coplanarLayerBoost = bannerPattern ? nextBannerLayerRank(submit.pose()) : 0;
             if (bannerPattern) {
                 customDiagLog("banner_rank" + batch.coplanarLayerBoost,
-                        renderTypeName(submit.renderType()), texture);
+                        meta.typeName, texture);
                 if (!bannerPipelineLogged) {
                     bannerPipelineLogged = true;
                     final RenderPipeline pipeline = bannerPipeline(submit.renderType());
@@ -1220,7 +1436,7 @@ public final class EntityRtCapture {
      * 第一人称手部 RT 层。
      */
     private static boolean isFirstPersonHandState(ModelFeatureRenderer.Submit<?> submit) {
-        if (!handCaptureWindow || !Minecraft.getInstance().options.getCameraType().isFirstPerson()) {
+        if (!handCaptureWindow || !frameFirstPerson) {
             return false;
         }
         return submit != null;
@@ -3242,6 +3458,11 @@ public final class EntityRtCapture {
         if (!CAPTURE_ENABLED) {
             return;
         }
+        // 2026-11-28：同 beginModel —— 帧外（GUI 图集烘焙 / PIP / 手 / 屏幕特效）
+        // 的提交原生会丢弃，这里也不再分配贴图槽，避免把实体槽表挤爆。
+        if (!entityFrameOpen) {
+            return;
+        }
         ++genericSubmitCount;
         // ⚠ 2026-11-16 修：一次 prepareGroup 里会**连续出现多个不同 RenderType** 的 custom 提交。
         // 26.3 的 CustomFeatureRenderer#buildGroup 是 for 循环逐个 getVertexBuilder(renderType)，
@@ -3267,51 +3488,16 @@ public final class EntityRtCapture {
         if (renderType == null) {
             return;
         }
-        final String typeName = renderTypeName(renderType);
-        if (typeName != null && typeName.contains("shadow")) {
-            customDiagLog("drop:shadow", typeName, null);
+        final RenderTypeMeta meta = getRenderTypeMeta(renderType);
+        final String typeName = meta.typeName;
+        if (meta.customDropReason != null) {
+            customDiagLog(meta.customDropReason, typeName, meta.customTexture);
             return;
         }
-        if (isScreenOverlayRenderType(typeName)) {
-            customDiagLog("drop:screen_overlay", typeName, null);
-            return;
-        }
-        final boolean endPortal = typeName != null && typeName.contains("end_portal");
-        Identifier texture = endPortal ? resolveSampler(renderType, "Sampler1") : null;
-        if (texture == null) {
-            texture = resolveSampler(renderType, "Sampler0");
-        }
-        if (texture == null) {
-            customDiagLog("drop:no_texture", typeName, null);
-            return;
-        }
-        // ── 2026-11-26 方块破坏裂纹覆盖层（可单独摘除的起点）────────────────────
-        // 原版「破坏动画」= submitBreakingBlockModel → BlockModelFeatureRenderer.Submit，
-        // RenderType 名 "crumbling"，Sampler0 是独立小图 textures/block/destroy_stage_N.png
-        // （不是图集）。原版光栅被 FeaturePreparedFrameTakeoverMixin 取消，所以这层只能由
-        // RT 自己画。OIT 变体（destroy_oit_stage_N，仅「改进透明」开且挖玻璃/冰时用）
-        // 的 alpha 语义是 OIT 权重（背景白 α≈0.19、裂纹黑 α≈0.45），过不了下面的
-        // 0.1 镂空口径；RT 没有 OIT，直接换成同阶段号的普通贴图。
-        final boolean destroyOverlay = isBlockDestroyOverlayTexture(texture);
-        if (destroyOverlay && texture.getPath().contains(DESTROY_OVERLAY_OIT_MARKER)) {
-            texture = Identifier.fromNamespaceAndPath(
-                    texture.getNamespace(),
-                    texture.getPath().replace(DESTROY_OVERLAY_OIT_MARKER, DESTROY_OVERLAY_MARKER));
-        }
-        // ── 2026-11-26 方块破坏裂纹覆盖层（起点结束）──────────────────────────
-        // ── 2026-11-26 掉落物/展示框/手持物 PBR（可单独摘除的起点）────────────────
-        // Sampler0 是方块图集的 custom 批次（掉落物、展示框里的物品、第一人称手持物、
-        // 活塞推动的方块…）此前走实体材质分支：中性 _n/_s + class 0（粗糙度 0.72、F0 0）
-        // ⇒ 资源包（SPBR/EXTREAL）的 item _n/_s 完全吃不到，金属剑无高光。
-        // 现在打 atlasMaterial 标：emit 时 pad2 = 0 ⇒ rchit/rahit 改按**地形材质路径**
-        // 求值（blockAtlas + LabPBR _n/_s + POM），与贴在地上的方块同一套 PBR。
-        // 图集槽号仅保留作 JNI 分桶参数；实体 _n/_s 兄弟查找对图集槽跳过。
-        final boolean atlasMaterial = BLOCKS_ATLAS_TEXTURE.equals(texture);
-        // ── 2026-11-26 掉落物/展示框/手持物 PBR（起点结束）──────────────────────
-        if (isEnchantedGlintTexture(texture)) {
-            customDiagLog("drop:enchanted_glint", typeName, texture);
-            return;
-        }
+        final boolean endPortal = meta.endPortal;
+        final Identifier texture = meta.customTexture;
+        final boolean destroyOverlay = meta.destroyOverlay;
+        final boolean atlasMaterial = meta.atlasMaterial;
         int textureSlot = slotFor(texture);
         if (textureSlot == 0) {
             customDiagLog("drop:no_slot", typeName, texture);
@@ -3319,20 +3505,11 @@ public final class EntityRtCapture {
         }
         customDiagLog("captured", typeName, texture);
         ActiveBatch customBatch = acquireBatch(textureSlot, false,
-                endPortal || isEmissiveGeometry(texture) || flameGeometry);
+                meta.emissive || flameGeometry);
         customBatch.projectiveUv = endPortal;
-        // 2026-11-15：地图（含物品展示框里的地图）与装饰图标走短格式 addVertex(FFF)，
-        // 必须显式打开短路径捕获，见 beginShortVertex。判据用贴图路径而不是 RenderType
-        // 名字：地图是动态贴图 minecraft:map/<id>，装饰是 map_decorations 图集。
-        // 2026-11-26：火焰层同地图一样只走短格式 addVertex(FFF)，必须打开短路径；
-        // 判据由 RenderTypeFeatureRendererMixin 从 "this instanceof FlameFeatureRenderer"
-        // 传入（不能靠贴图路径 —— 火焰用的是 blocks 图集，和普通方块几何同槽）。
-        customBatch.positionOnlyCapture = isMapGeometry(texture) || flameGeometry;
+        customBatch.positionOnlyCapture = meta.mapGeometry || flameGeometry;
         customBatch.flameGeometry = flameGeometry;
         customBatch.atlasMaterial = atlasMaterial;
-        // ── 2026-11-26 物品批次逐顶点 MV 历史 ──────────────────────────────────
-        // pendingCustomItemKey 由 noteItemSubmitKey 在 submit 头部置好；此处开批时
-        // 消费（置 null，避免同一 key 泄漏给后续非物品批次，比如破坏裂纹/火焰层）。
         customBatch.customItemKey = pendingCustomItemKey;
         if (pendingCustomItemKey != null) {
             customBatch.vertexHistory = customItemVertexHistories;
@@ -3340,25 +3517,15 @@ public final class EntityRtCapture {
             customBatch.vertexHistoryMaxKeys = CUSTOM_VERTEX_HISTORY_MAX_KEYS;
             pendingCustomItemKey = null;
         }
-        // ── 2026-11-26 物品批次逐顶点 MV 历史（结束）────────────────────────────
-        // ── 2026-11-26 方块破坏裂纹覆盖层 ──────────────────────────────────────
-        // 裂纹顶点由 SheetedDecalTextureGenerator 写出：addVertex(FFF) 只落位置，UV 是
-        // 在 setNormal 里按世界坐标投影算出、最后才经 setUv 补写 —— 全格式钩子
-        // （addVertex 11 参）根本不会被调用，所以此前顶点一个都没进批次。短格式路径的
-        // 收尾正好挂在 setUv 上（见 setShortVertexUv），天然拿到最终 UV。
         if (destroyOverlay) {
             customBatch.positionOnlyCapture = true;
             customBatch.destroyOverlay = true;
             customDiagLog("destroy_overlay", typeName, texture);
         }
-        // ── 2026-11-26 方块破坏裂纹覆盖层（结束）──────────────────────────────
         if (customBatch.positionOnlyCapture) {
             customDiagLog("map_short", typeName, texture);
         }
-        // 2026-11-03 诊断：第一人称下这条 custom 路径就是"手持物品"（RenderTypeFeatureRendererMixin
-        // 的注释第 28 行：Item → 物品展示框里的物品、掉落物、第一人称手持物品）。
-        // 打上标记后 uploadBatch 会顺带打印它的 vertexCount 与 UV 范围。
-        customBatch.diagHand = handCaptureWindow && Minecraft.getInstance().options.getCameraType().isFirstPerson();
+        customBatch.diagHand = handCaptureWindow && frameFirstPerson;
         if (endPortal && !endPortalLogged) {
             endPortalLogged = true;
             System.out.println("[RTX-ENTITY] end portal geometry captured, slot="
@@ -3497,7 +3664,7 @@ public final class EntityRtCapture {
      * 看 RenderPipeline 的 location。命中后本批次整体外移一个 rank
      * （见 {@link ActiveBatch#coplanarLayerBoost}）。</p>
      */
-    private static boolean isBannerPattern(RenderType renderType) {
+    private static boolean isBannerPatternUncached(RenderType renderType) {
         final RenderPipeline pipeline = bannerPipeline(renderType);
         if (pipeline == null) {
             return false;

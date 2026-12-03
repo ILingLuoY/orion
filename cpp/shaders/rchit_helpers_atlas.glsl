@@ -399,6 +399,38 @@ vec2 dhFaceUv(vec3 hitPos, float normalIndex)
     return vec2(1.0 - pos.z, 1.0 - pos.y);                        // east
 }
 
+vec3 voxyLodAlbedoTiled(float mipShade, vec2 uv, vec2 uv0, vec2 uv1, vec2 uv2,
+    vec3 worldHitPos, vec3 geoNormal, float fallbackMip, vec3 tintOrFallback)
+{
+    if(mipShade < 0.0)
+    {
+        return tintOrFallback;
+    }
+    float shade = mipShade - floor(mipShade);
+    bool isGreedyTile = all(lessThan(abs(uv1 - uv0), vec2(1.0e-5)))
+        && all(lessThan(abs(uv2 - uv0), vec2(1.0e-5)));
+    if(isGreedyTile)
+    {
+        float faceIdx = (abs(geoNormal.y) > 0.5)
+            ? (geoNormal.y > 0.0 ? 1.0 : 0.0)
+            : ((abs(geoNormal.z) > 0.5)
+                ? (geoNormal.z > 0.0 ? 3.0 : 2.0)
+                : (geoNormal.x > 0.0 ? 5.0 : 4.0));
+        float blockMip = clamp(dhBlockMip(worldHitPos, geoNormal), 0.0, 4.0);
+        vec2 tileOrigin = uv0 - vec2(0.5 / VOXY_ATLAS_SIZE);
+        float inset = exp2(ceil(blockMip)) * (0.5 / VOXY_ATLAS_SIZE);
+        vec2 tileSpan = vec2(VOXY_TILE_PIXELS / VOXY_ATLAS_SIZE);
+        vec2 safeUV = clamp(
+            tileOrigin + dhFaceUv(worldHitPos, faceIdx) * tileSpan,
+            tileOrigin + inset,
+            tileOrigin + tileSpan - inset
+        );
+        return textureLod(voxyLodAtlas, safeUV, blockMip).rgb * tintOrFallback * shade;
+    }
+    vec2 safeUV = voxyTileSafeUV(uv, uv0, uv1, uv2, fallbackMip);
+    return textureLod(voxyLodAtlas, safeUV, fallbackMip).rgb * tintOrFallback * shade;
+}
+
 // =====================================================
 // DH far field: fake-texture "grit" (DH's own applyNoise)
 // =====================================================

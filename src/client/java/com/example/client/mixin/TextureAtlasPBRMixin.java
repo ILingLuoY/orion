@@ -837,12 +837,25 @@ public class TextureAtlasPBRMixin {
         final List<PBRAtlasStorage.OmmSpriteRegion> ommSpriteRegions =
                 new ArrayList<>(preparations.regions().size());
 
+        // Reset clear-glass clean UV rect before scanning the stitched block atlas
+        PBRAtlasStorage.clearGlassCleanUvValid = false;
+
         for (var entry : preparations.regions().entrySet()) {
             String spriteName =
                     entry.getKey().toString();
 
             TextureAtlasSprite sprite =
                     entry.getValue();
+
+            // Capture non-cutout white_stained_glass UV rect for clear glass UV remapping
+            if ("minecraft:block/white_stained_glass".equals(spriteName) ||
+                    spriteName.endsWith("block/white_stained_glass")) {
+                PBRAtlasStorage.clearGlassCleanU0 = sprite.getU0();
+                PBRAtlasStorage.clearGlassCleanV0 = sprite.getV0();
+                PBRAtlasStorage.clearGlassCleanU1 = sprite.getU1();
+                PBRAtlasStorage.clearGlassCleanV1 = sprite.getV1();
+                PBRAtlasStorage.clearGlassCleanUvValid = true;
+            }
 
             SpriteContentsExtension ext =
                     (SpriteContentsExtension)
@@ -965,6 +978,11 @@ public class TextureAtlasPBRMixin {
         }
 
         PBRAtlasStorage.setOmmSpriteRegions(ommSpriteRegions);
+
+        try {
+            com.example.client.lod.OrionLodBlockAtlas.onBlockAtlasStitched(preparations.regions());
+        } catch (Throwable ignored) {
+        }
 
 
         long normalPtr =

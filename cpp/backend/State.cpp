@@ -6,6 +6,8 @@
 #include "TrackingHooks.h"
 
 #include <cstdlib>
+#include <cmath>
+#include <algorithm>
 
 
 
@@ -503,6 +505,11 @@ VkBuffer g_rrGuideRelaxCachedCamera = VK_NULL_HANDLE;
 uint32_t g_rrGuideViewGeneration = 0u;
 uint32_t g_rrGuideRelaxCachedGeneration = 0u;
 std::atomic<float> g_rrFarCloudDistance{4000.0f};
+std::atomic<float> g_cloudFrameDeltaSec{0.0167f};
+std::atomic<float> g_cloudCurDlssJitterX{0.0f};
+std::atomic<float> g_cloudCurDlssJitterY{0.0f};
+std::atomic<bool> g_cloudMsCacheReady{false};
+std::atomic<bool> g_cloudMsCacheNeedsFullRebuild{true};
 std::atomic<bool> g_godRayEnabled{true};
 std::atomic<int> g_godRaySteps{20};
 std::atomic<int> g_godRayOcclusionSamples{3};
@@ -565,7 +572,9 @@ VkBuffer g_tlasInstancesBuffer =
     VK_NULL_HANDLE;
 VkDeviceMemory g_tlasInstancesMemory =
     VK_NULL_HANDLE;
+void* g_tlasInstancesMapped = nullptr;
 VkDeviceAddress g_tlasInstancesAddress = 0;
+uint64_t g_terrainBlasMutationSerial = 1u;
 VkBuffer g_sectionVertexAddressBuffer =
     VK_NULL_HANDLE;
 VkDeviceMemory g_sectionVertexAddressMemory =
@@ -707,19 +716,19 @@ float g_nrdSmoothedFrameTimeMs = 1000.0f / 60.0f;
 
 
 VkDescriptorPool
-    g_sdrPostDescriptorPool =
+    g_displayPostDescriptorPool =
         VK_NULL_HANDLE;
 VkDescriptorSet
-    g_sdrPostDescriptorSet =
+    g_displayPostDescriptorSet =
         VK_NULL_HANDLE;
 VkDescriptorSetLayout
-    g_sdrPostDescriptorSetLayout =
+    g_displayPostDescriptorSetLayout =
         VK_NULL_HANDLE;
 VkPipelineLayout
-    g_sdrPostPipelineLayout =
+    g_displayPostPipelineLayout =
         VK_NULL_HANDLE;
 VkPipeline
-    g_sdrPostPipeline =
+    g_displayPostPipeline =
         VK_NULL_HANDLE;
 VkBuffer
     g_sdrAces2LutBuffer =
@@ -759,25 +768,9 @@ bool
         false;
 std::atomic<bool> g_hdrRequested{false};
 std::atomic<bool> g_hdrSurfaceSupported{false};
-VkDescriptorPool  g_hdrEncodeDescriptorPool  = VK_NULL_HANDLE;
-VkDescriptorSet   g_hdrEncodeDescriptorSet   = VK_NULL_HANDLE;
-VkDescriptorSetLayout g_hdrEncodeDescriptorSetLayout = VK_NULL_HANDLE;
-VkPipelineLayout  g_hdrEncodePipelineLayout   = VK_NULL_HANDLE;
-VkPipeline        g_hdrEncodePipeline          = VK_NULL_HANDLE;
-VkImage        g_hdr10Image    = VK_NULL_HANDLE;
-VkDeviceMemory g_hdr10Memory   = VK_NULL_HANDLE;
-VkImageView    g_hdr10View     = VK_NULL_HANDLE;
-VkImageLayout  g_hdr10Layout   = VK_IMAGE_LAYOUT_UNDEFINED;
-uint32_t       g_hdr10Width    = 0;
-uint32_t       g_hdr10Height   = 0;
 
-
-VkPipeline
-    g_hdrPostPipeline =
-        VK_NULL_HANDLE;
-bool
-    g_hdrPresentationWasActive =
-        false;
+// 上一帧是否以 HDR10 呈现（SDR / HDR 现在共用 g_displayPostPipeline，仅切换时记日志）。
+bool g_hdrPresentationWasActive = false;
 
 
 std::atomic_bool g_aeEnabled{true};
@@ -789,7 +782,15 @@ static constexpr bool kAE_EXTENDED_MIN_EV = true;
 float g_aeMinEV = kAE_EXTENDED_MIN_EV ? -5.5f : -4.0f;
 // 2026-11-26: maxEV 2.2 -> 1.0。实机日志（rt_debug.log 2026-11-26 21:10）夜间 avgLogLuma
 // 跌到 -5.8 时 EV 顶死 2.2（增益 2^1.1≈2.14），夜间亮源全部打白。回退：改回 2.2f。
-float g_aeMaxEV = 1.0f;
+//
+// 2026-11-29：1.0 -> 3.0。查清那次"夜间打白"不是 maxEV 太高，而是
+// autoExposureCompensation=+2.0 被塞进 keyEV 之后整条 AE 常年顶在天花板上
+// （rt_debug.log 2026-11-28/29 实测：76.1% 的 [RR-7 STATE] targetEV 恒 = maxEV，
+// currentEV 冻在 0.985，自动曝光实际退化成一条恒定 ×1.41 的固定增益）。
+// 补偿归零后实测白天 targetEV ≈ -0.2 EV，根本碰不到天花板；而 1.0 的上限
+// 让洞穴/夜间最多只能提亮 1 EV（还要被 exposureStrength 再砍一半），所以放开。
+// 回退：改回 1.0f。
+float g_aeMaxEV = 3.0f;
 float g_aeAdaptUpRate = 1.1f;
 float g_aeAdaptDownRate = 2.0f;
 float g_aeTrimLow = aeEnvFloat("ORION_AE_TRIM_LOW", 0.15f);
@@ -806,6 +807,252 @@ float g_aeCloudWeight =
     aeEnvFloat("ORION_AE_CLOUD_WEIGHT", AE_DEFAULT_CLOUD_WEIGHT);
 float g_aeTransitionEv =
     aeEnvFloat("ORION_AE_TRANSITION_EV", AE_DEFAULT_TRANSITION_EV);
+
+
+// 2026-11-28：tonemap 显示锚点补偿（治"地表过曝 / 天空过暗"的锚点错位）。
+//
+// 问题：自动曝光的 key（AE_DEFAULT_KEY_EV）是**按 Uchimura(mode 0) 的中间调**标定的
+// —— 0.18 场景灰在 Uchimura 下映射到 116.7/255。但 2026-11-26 把出厂默认 tonemap
+// 切到了 ACES2(mode 6)，而 ACES2 的曲线把 0.18 灰压到 89.9/255（暗 0.76 EV）。
+// 于是同一条 AE 在不同模式下显示亮度差一档以上，用户只能靠 autoExposureCompensation
+// 手搓 —— 而出厂默认里那个值是 **2.0**（+2 EV），比 ACES2 真正需要的 +0.76 EV
+// 多出 1.24 EV，直接把太阳直射面推到 226~240/255（近白），天空只爬到肩部，
+// 相对对比反转 => 眼睛看到的正是"地表过曝、天空变暗"。
+//
+// 做法：把每个 tonemap 的"0.18 灰显示值"对齐到 Uchimura 的基准（116.7/255），
+// 差值折成 EV 加进 AE 的 key。这样：
+//   · 换 tonemap 模式不再改变整体曝光，各模式都不会天生过曝/过暗；
+//   · autoExposureCompensation 回归"用户相对微调"语义，0 = 中性。
+// 数值来源：_tmp/tonemap_anchor_calc.py 按 post_display_common.glsl / aces2_bake_lut.comp
+// 逐曲线复算（postContrast=1.0、gamma=2.2、灰轴 0.18）求得的中灰显示值：
+//   mode0 Uchimura 0.1790(116.7) / mode1 AgX 0.2145(126.7) / mode2 Khronos 0.1400(104.3)
+//   mode3 ACES filmic 0.2131(126.3) / mode4 U2 0.1283(100.3) / mode5 Reinhard 0.1525(108.5)
+//   mode6 ACES2 0.1008(89.9)
+// 回退：把本函数恒返回 0.0f，并把 autoExposureCompensation 调回原值。
+float tonemapDisplayAnchorEV(int tonemapMode)
+{
+    switch(tonemapMode)
+    {
+        case 1:  return -0.32f;   // AgX
+        case 2:  return +0.28f;   // Khronos PBR Neutral
+        case 3:  return -0.20f;   // ACES filmic (Stephen Hill 拟合)
+        case 4:  return +0.54f;   // Uncharted 2 / Hable
+        case 5:  return +0.28f;   // Reinhard-Jodie
+        case 6:  return +0.76f;   // ACES2（当前出厂默认）
+        default: return  0.0f;    // Uchimura 即基准
+    }
+}
+
+// =====================================================
+// 2026-11-29 白平衡矩阵（色彩管理 UBO 的 wbColumn*）
+//
+// 目标：把"色温 T / 色调 tint 下拍摄的场景白"适配到 6500 K 参考白，输出一个
+// 3×3 矩阵给着色器在**线性、tonemap 之前**乘。三点设计约束：
+//   1. 6500 K / tint 0 必须是**严格单位阵** —— 出厂零影响，老存档画面逐位不变；
+//   2. 必须保亮度 —— 灰轴上的中性色经过它不能变亮变暗；
+//   3. 物理上说得通 —— 走 Planckian 轨迹（Kim et al. 2002 三次拟合）+ Bradford CAT，
+//      不是网上那种拍脑袋的 RGB 曲线。
+//
+// 做法：
+//   srcWhite = planckianXY(T, tint)        场景白（tint 沿 uv 垂直方向推绿/洋红）
+//   dstWhite = planckianXY(6500, 0)        **参考白不是 D65**，就取 6500 K 的黑体白，
+//                                          这样 T=6500/tint=0 时 src==dst ⇒ 增益全 1
+//   CAT      = RGB_from_XYZ(D65) · Mbrad⁻¹ · diag(cone_dst/cone_src) · Mbrad · XYZ_from_RGB(D65)
+// =====================================================
+namespace
+{
+struct Mat3
+{
+    float m[9];  // 行主序：m[row * 3 + col]
+
+    static Mat3 identity()
+    {
+        Mat3 r{};
+        r.m[0] = r.m[4] = r.m[8] = 1.0f;
+        return r;
+    }
+
+    Mat3 operator*(const Mat3& o) const
+    {
+        Mat3 r{};
+        for(int row = 0; row < 3; ++row)
+        {
+            for(int col = 0; col < 3; ++col)
+            {
+                float sum = 0.0f;
+                for(int k = 0; k < 3; ++k)
+                {
+                    sum += m[row * 3 + k] * o.m[k * 3 + col];
+                }
+                r.m[row * 3 + col] = sum;
+            }
+        }
+        return r;
+    }
+};
+
+// Planckian locus 的 CIE xy（Kim et al. 2002，1667–25000 K）。
+void planckianXY(float kelvin, float& ox, float& oy)
+{
+    const float t = std::clamp(kelvin, 1667.0f, 25000.0f);
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+
+    const float x = (t <= 4000.0f)
+        ? (-0.2661239e9f / t3 - 0.2343589e6f / t2 + 0.8776956e3f / t + 0.179910f)
+        : (-3.0258469e9f / t3 + 2.1070379e6f / t2 + 0.2226347e3f / t + 0.240390f);
+
+    const float x2 = x * x;
+    const float x3 = x2 * x;
+
+    float y;
+    if(t <= 2222.0f)
+    {
+        y = -1.1063814f * x3 - 1.34811020f * x2 + 2.18555832f * x - 0.20219683f;
+    }
+    else if(t <= 4000.0f)
+    {
+        y = -0.9549476f * x3 - 1.37418593f * x2 + 2.09137015f * x - 0.16748867f;
+    }
+    else
+    {
+        y = 3.0817580f * x3 - 5.87338670f * x2 + 3.75112997f * x - 0.37001483f;
+    }
+
+    ox = x;
+    oy = std::max(y, 1.0e-4f);
+}
+
+// xy + Y=1 → XYZ
+void xyToXYZ(float x, float y, float* out)
+{
+    out[0] = x / y;
+    out[1] = 1.0f;
+    out[2] = (1.0f - x - y) / y;
+}
+}  // namespace
+
+void computeWhiteBalanceMatrix(float kelvin, float tint, float* colMajor9)
+{
+    const Mat3 identity = Mat3::identity();
+
+    if(colMajor9 == nullptr)
+    {
+        return;
+    }
+
+    // 6500 K / tint 0 必须严格单位阵：走完 Planckian + Bradford + 保亮度归一会
+    // 留下 ~3e-7 的舍入误差，默认档会悄悄改变画面颜色。这里直接短路。
+    if(std::fabs(kelvin - 6500.0f) < 1.0e-3f && std::fabs(tint) < 1.0e-4f)
+    {
+        for(int i = 0; i < 9; ++i)
+        {
+            colMajor9[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+
+    // 参考白：6500 K 黑体（不是 D65 —— 见上方约束 1）。
+    float refX = 0.0f, refY = 0.0f;
+    planckianXY(6500.0f, refX, refY);
+
+    float srcX = 0.0f, srcY = 0.0f;
+    planckianXY(kelvin, srcX, srcY);
+
+    // 色调：在 y 上推（tint > 0 = 更绿），钳住避免退化。
+    srcY = std::clamp(srcY * (1.0f + 0.12f * tint), 1.0e-3f, 0.99f);
+    if(srcX + srcY >= 1.0f)
+    {
+        srcX = std::max(1.0e-3f, 0.99f - srcY);
+    }
+
+    float refXYZ[3], srcXYZ[3];
+    xyToXYZ(refX, refY, refXYZ);
+    xyToXYZ(srcX, srcY, srcXYZ);
+
+    // sRGB/Rec.709 原色（D65）的 XYZ 双向矩阵，行主序。
+    const Mat3 xyzFromRgb{
+        { 0.4124564f, 0.3575761f, 0.1804375f,
+          0.2126729f, 0.7151522f, 0.0721750f,
+          0.0193339f, 0.1191920f, 0.9503041f } };
+    const Mat3 rgbFromXyz{
+        {  3.2404542f, -1.5371385f, -0.4985314f,
+          -0.9692660f,  1.8760108f,  0.0415560f,
+           0.0556434f, -0.2040259f,  1.0572252f } };
+
+    // Bradford 锥响应
+    const Mat3 brad{
+        {  0.8951f,  0.2664f, -0.1614f,
+          -0.7502f,  1.7135f,  0.0367f,
+           0.0389f, -0.0685f,  1.0296f } };
+    const Mat3 bradInv{
+        {  0.9869929f, -0.1470543f,  0.1599627f,
+           0.4323053f,  0.5183603f,  0.0492912f,
+          -0.0085287f,  0.0400428f,  0.9684867f } };
+
+    auto cone = [&](const float* xyz, float* out)
+    {
+        for(int row = 0; row < 3; ++row)
+        {
+            out[row] = brad.m[row * 3 + 0] * xyz[0] +
+                       brad.m[row * 3 + 1] * xyz[1] +
+                       brad.m[row * 3 + 2] * xyz[2];
+        }
+    };
+
+    float refCone[3], srcCone[3];
+    cone(refXYZ, refCone);
+    cone(srcXYZ, srcCone);
+
+    Mat3 gain = Mat3::identity();
+    for(int i = 0; i < 3; ++i)
+    {
+        const float denom = (std::fabs(srcCone[i]) > 1.0e-6f) ? srcCone[i] : 1.0e-6f;
+        gain.m[i * 3 + i] = refCone[i] / denom;
+    }
+
+    Mat3 cat = rgbFromXyz * bradInv * gain * brad * xyzFromRgb;
+
+    // 保亮度：灰轴 (1,1,1) 的输出亮度加权必须回到 1。
+    // 否则改色温会连带改曝光，用户没法把"色温"和"曝光"分开调。
+    const float lumaR = 0.2126f, lumaG = 0.7152f, lumaB = 0.0722f;
+    const float greyLuma =
+        lumaR * (cat.m[0] + cat.m[1] + cat.m[2]) +
+        lumaG * (cat.m[3] + cat.m[4] + cat.m[5]) +
+        lumaB * (cat.m[6] + cat.m[7] + cat.m[8]);
+
+    if(std::isfinite(greyLuma) && greyLuma > 1.0e-4f)
+    {
+        const float inv = 1.0f / greyLuma;
+        for(int i = 0; i < 9; ++i)
+        {
+            cat.m[i] *= inv;
+        }
+    }
+    else
+    {
+        cat = identity;
+    }
+
+    // 数值异常兜底（NaN/Inf 会把整屏变黑）。
+    for(int i = 0; i < 9; ++i)
+    {
+        if(!std::isfinite(cat.m[i]))
+        {
+            cat = identity;
+            break;
+        }
+    }
+
+    // 行主序 → GLSL mat3 列主序
+    for(int col = 0; col < 3; ++col)
+    {
+        for(int row = 0; row < 3; ++row)
+        {
+            colMajor9[col * 3 + row] = cat.m[row * 3 + col];
+        }
+    }
+}
 
 // 2026-11-15：云合成 shoulder 的现场旋钮（不需要重新编译就能 A/B）。
 //   ORION_CLOUD_SHOULDER_STRENGTH：白点公式里的曝光强度指数。
@@ -1307,8 +1554,8 @@ std::atomic<float> g_planeCloudCoverage{0.45f};
 std::atomic<float> g_planeCloudOctaves{5.0f};
 std::atomic<float> g_planeCloudFadeDistance{100000.0f};
 std::atomic<float> g_planeCloudBrightness{1.0f};
-std::atomic<uint32_t> g_cloudResFloorPercent{0u};
-std::atomic<uint32_t> g_cloudTemporalMode{2u};
+std::atomic<uint32_t> g_cloudResFloorPercent{85u};
+std::atomic<uint32_t> g_cloudTemporalMode{1u};
 std::atomic<float> g_cloudFarStepDensity{0.45f};
 std::atomic<bool> g_cloudFadeFollowsRrMode{true};
 std::atomic<float> g_cloudTwoTierStep{1.0f};
@@ -1393,7 +1640,7 @@ std::atomic<float> g_cloudWeatherCoupling{1.00f};
 std::atomic<float> g_cloudPowderEffect{0.65f};
 std::atomic<float> g_cloudSilverSpread{0.85f};
 std::atomic<float> g_cloudSharpness{0.75f};
-std::atomic<float> g_cloudBaseErosion{0.55f};
+std::atomic<float> g_cloudBaseErosion{0.85f};
 std::atomic<float> g_cloudProfileType{0.25f};
 std::atomic<float> g_cloudProfileTypeSpread{0.0f};
 std::atomic<float> g_cloudWispyStrength{0.25f};
@@ -1407,18 +1654,33 @@ std::atomic<float> g_waterPhysicalPhase{0.0f};
 std::atomic<float> g_sunDiskLuminance{1.20f};
 std::atomic<float> g_sunHaloStrength{0.18f};
 std::atomic<float> g_sunAngularDiameterDegrees{0.53f};
+// 2026-11-30：太阳光晕（米氏前向瓣）的角半径，度。车道 = CameraUBO.skyModelParams.x
+// （原 g_skyModel 的旧车道已退役：B2b 之后 Hillaire 是唯一模型，没有 shader 读它）。
+std::atomic<float> g_sunAureoleWidthDegrees{6.0f};
+
 std::atomic<float> g_starIntensity{1.0f};
 std::atomic<float> g_sunTintStrength{0.6f};
 std::atomic<bool> g_skyScatterEnabled{true};
 std::atomic<float> g_skyScatterIntensity{1.0f};
 std::atomic<float> g_ozoneStrength{1.0f};
 std::atomic<float> g_cloudPowderStrength{1.0f};
+std::atomic<float> g_cloudClusterBreakup{0.75f};
+std::atomic<float> g_cloudOnlineResidual{0.75f};
 
 // 2026-11-01 天空散射模型（0 = Bruneton 预计算 LUT，1 = Hillaire 结构）
 // + A 档辐亮度标定倍率。车道 = CameraUBO.skyModelParams.x / .y，
 // 设置界面经 Java_com_example_vulkan_NativeVulkan_setSkyModelSettings 下发。
 std::atomic<int> g_skyModel{0};
 std::atomic<float> g_skyModelScale{1.0f};
+// 2026-12-01 Hillaire 2020 大气物理参数（JniSettings::setPhysicalAtmosphereSettings
+// 与 Settings::populateAtmoParams 的共享原子量；出厂值 = RTXSettingsConfig 默认）。
+std::atomic<float> g_atmoRayleighScale{1.0f};
+std::atomic<float> g_atmoMieDensityScale{1.0f};
+std::atomic<float> g_atmoMieAnisotropy{0.80f};
+std::atomic<float> g_atmoOzoneScale{1.0f};
+std::atomic<float> g_atmoMultiScatterScale{1.0f};
+std::atomic<float> g_atmoAerialPerspectiveScale{1.0f};
+std::atomic<float> g_atmoNightAirglowScale{1.0f};
 // 2026-11-01 追加两个大气可调项（车道 = CameraUBO.skyModelParams.z / .w）：
 //   g_skyNightAmbient = 夜间天空底光倍率（0 = 关，1 = 出厂）
 //   g_skyRainDim      = 雨天/雷暴天空压暗倍率（0 = 不压暗，1 = 出厂，>1 更狠）
@@ -1701,6 +1963,7 @@ bool g_pbrBc7AllowForNextUpload = true;
 std::atomic<int>   g_postTonemapMode{0};
 std::atomic<float> g_postExposureStrength{0.6f};
 std::atomic<float> g_postContrast{1.35f};
+std::atomic<int>   g_postContrastCurve{1};
 std::atomic<float> g_postSaturation{1.08f};
 std::atomic<float> g_postGamma{2.2f};
 std::atomic<float> g_postGainR{1.0f};
@@ -1713,6 +1976,20 @@ float              g_lastTlasCullForward[3]{0.0f, 0.0f, -1.0f};
 float              g_lastTlasCullPos[3]{0.0f, 0.0f, 0.0f};
 bool               g_lastTlasCullValid = false;
 std::atomic<float> g_postBloomStrength{0.0f};
+std::atomic<float> g_postSharpenStrength{0.20f};
+// 2026-11-29 色彩管理：出厂值全部是"零影响"（6500 K / tint 0 = 单位阵；
+// 203 / 1000 nits 与改造前的编译期常量逐位一致；色域压缩 0 = 关；抖动 1 = 现状）。
+std::atomic<float> g_colorManageKelvin{6500.0f};
+std::atomic<float> g_colorManageTint{0.0f};
+std::atomic<float> g_hdrReferenceWhiteNits{203.0f};
+std::atomic<float> g_hdrPeakNits{1000.0f};
+std::atomic<float> g_gamutCompress{0.0f};
+std::atomic<float> g_postDitherScale{1.0f};
+VkBuffer g_postDisplayUboBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_postDisplayUboMemory = VK_NULL_HANDLE;
+PostDisplayUbo* g_postDisplayUboMapped = nullptr;
+std::atomic<int> g_colorDiagnosticMode{0};
+std::atomic<int> g_atlasColorVkFormat{VK_FORMAT_UNDEFINED};
 std::atomic<float> g_cgExposureEV{0.00f};
 std::atomic<float> g_cgBlackPoint{0.00f};
 std::atomic<float> g_cgWhitePoint{1.00f};
@@ -1783,6 +2060,7 @@ bool g_entityFrameOpen = false;
 bool g_particleFrameOpen = false;
 std::atomic<bool> g_entityRebuildRequested{false};
 std::atomic<bool> g_handRebuildRequested{false};
+std::atomic<bool> g_thirdPersonImmediateRebuild{false};
 // 2026-11-12 实例化第 2 步：mesh key → N 组 3×4 行主序实例矩阵（见 OrionInternal.h）
 std::unordered_map<uint64_t, std::vector<float>> g_entityMeshInstances;
 uint64_t g_lastDynamicRTASUpdateFrame = UINT64_MAX;
@@ -1831,6 +2109,7 @@ std::mutex g_visibleSectionKeysMutex;
 std::vector<uint64_t> g_visibleSectionKeys;
 std::atomic<uint32_t> g_visibleSectionKeyCount{0u};
 std::unordered_set<uint64_t> g_dirtySectionKeys;
+std::unordered_set<uint64_t> g_dirtyDynamicClassKeys;
 std::atomic<bool> g_forceSectionASReset{false};
 std::atomic<bool> g_worldGeometryDirty{false};
 std::atomic<uint64_t> g_worldGeometryRevision{0u};
@@ -1978,6 +2257,8 @@ uint32_t g_vptBestLightTileColumns = 0u;
 uint32_t g_vptBestLightTileRows = 0u;
 VkBuffer g_vptLightGridBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_vptLightGridMemory = VK_NULL_HANDLE;
+VkBuffer g_vptLightGridBackBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_vptLightGridBackMemory = VK_NULL_HANDLE;
 VkPipeline g_vptLightGridPipeline = VK_NULL_HANDLE;
 VkPipelineLayout g_vptLightGridPipelineLayout = VK_NULL_HANDLE;
 VkPipeline g_vptRestirSpatialPipeline = VK_NULL_HANDLE;
@@ -2100,11 +2381,18 @@ VkDescriptorSet g_bloomUpsampleSets[BLOOM_MIP_COUNT]{};
 VkDescriptorSet g_bloomCompositeSet = VK_NULL_HANDLE;
 VkPipelineLayout g_bloomPrefilterPipelineLayout = VK_NULL_HANDLE;
 VkPipelineLayout g_bloomBlurPipelineLayout = VK_NULL_HANDLE;
+VkPipelineLayout g_bloomUpsamplePipelineLayout = VK_NULL_HANDLE;
 VkPipelineLayout g_bloomCompositePipelineLayout = VK_NULL_HANDLE;
 VkPipeline g_bloomPrefilterPipeline = VK_NULL_HANDLE;
 VkPipeline g_bloomDownsamplePipeline = VK_NULL_HANDLE;
 VkPipeline g_bloomUpsamplePipeline = VK_NULL_HANDLE;
 VkPipeline g_bloomCompositePipeline = VK_NULL_HANDLE;
+VkImage g_rcasOutputImage = VK_NULL_HANDLE;
+VkDeviceMemory g_rcasOutputMemory = VK_NULL_HANDLE;
+VkImageView g_rcasOutputView = VK_NULL_HANDLE;
+uint32_t g_rcasOutputWidth = 0u;
+uint32_t g_rcasOutputHeight = 0u;
+VkImageLayout g_rcasOutputLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 VkBuffer g_dynamicLightBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_dynamicLightMemory = VK_NULL_HANDLE;
 DynamicLightUpload g_dynamicLightUpload{};
@@ -2166,6 +2454,8 @@ VkPipeline g_sharcCompactPipeline = VK_NULL_HANDLE;
 bool g_sharcCompactPipelineFailed = false;
 VkPipeline g_k2MegaCompactPipeline = VK_NULL_HANDLE;
 bool g_k2MegaCompactPipelineFailed = false;
+VkPipeline g_k2MatResolvePipeline = VK_NULL_HANDLE;
+bool g_k2MatResolvePipelineFailed = false;
 // ④ K2-D 再拆分（默认开，ORION_K2_SPLIT2=0 回退到 ③ 的 K2-D/K2-I 两腿）：
 // K2-SUN（水+太阳直射/GGX/SSS/RTAO）+ K2-LOC（局部光/水面反射太阳/GGX 镜面）
 VkPipeline g_k1GlassPipeline = VK_NULL_HANDLE;
@@ -2196,11 +2486,16 @@ VkStridedDeviceAddressRegionKHR g_k2locGlossyCallableRegion{};
 // ⑤ K2-SUN 再拆分（默认开，ORION_K2_SPLIT3=0 回退 ④ 三腿）：K2-SUNA（水+RTAO）
 // + K2-SUNB（阴影+GGX+植被SSS，load-add 复用 binding 89）。全局量定义跟随 ④。
 VkPipeline g_k2sunAPipeline = VK_NULL_HANDLE;
+VkPipeline g_k2WaterPipeline = VK_NULL_HANDLE;
 VkPipeline g_k2sunBPipeline = VK_NULL_HANDLE;
 VkStridedDeviceAddressRegionKHR g_k2sunARaygenRegion{};
 VkStridedDeviceAddressRegionKHR g_k2sunAMissRegion{};
 VkStridedDeviceAddressRegionKHR g_k2sunAHitRegion{};
 VkStridedDeviceAddressRegionKHR g_k2sunACallableRegion{};
+VkStridedDeviceAddressRegionKHR g_k2WaterRaygenRegion{};
+VkStridedDeviceAddressRegionKHR g_k2WaterMissRegion{};
+VkStridedDeviceAddressRegionKHR g_k2WaterHitRegion{};
+VkStridedDeviceAddressRegionKHR g_k2WaterCallableRegion{};
 VkStridedDeviceAddressRegionKHR g_k2sunBRaygenRegion{};
 VkStridedDeviceAddressRegionKHR g_k2sunBMissRegion{};
 VkStridedDeviceAddressRegionKHR g_k2sunBHitRegion{};
@@ -2250,6 +2545,7 @@ VkCommandPool g_rtDescriptorRingCmdPool = VK_NULL_HANDLE;
 VkCommandBuffer g_rtDescriptorRingCmd = VK_NULL_HANDLE;
 bool g_rtDescriptorRingReady = false;
 bool g_rtDescriptorRingLastPublishUsedRing = false;
+std::atomic<bool> g_worldResetPendingDescriptorSync{false};
 uint32_t g_rtDescriptorRingUsedMask = 0u;
 uint64_t g_rtDescriptorRingLastUsedFrame[RT_DESCRIPTOR_RING_SIZE] = {
     UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX
@@ -2392,15 +2688,8 @@ float g_sunShadowFarBuiltPhase = 0.0f;
 float g_sunShadowFarBuiltCenter[3] = { 0.0f, 0.0f, 0.0f };
 uint64_t g_cloudSpvStampSeen = 0ull;
 int g_cloudSpvWatchCountdown = 0;
-BrunetonLutImage g_brTransmittance;
-BrunetonLutImage g_brIrradiance;
-BrunetonLutImage g_brDeltaIrradiance;
-BrunetonLutImage g_brScattering;
-BrunetonLutImage g_brSingleMie;
-BrunetonLutImage g_brDeltaRayleigh;
-BrunetonLutImage g_brDeltaMie;
-BrunetonLutImage g_brDeltaMultiple;
-BrunetonLutImage g_brDeltaScatteringDensity;
+// 2026-12-01 Hillaire 迁移已删除 BrunetonLutImage 类型与其资源对象；
+// 这里保留的历史 g_br* Vulkan 句柄仅供 A/B 追踪，不再有消费者。
 VkSampler g_brLutSampler = VK_NULL_HANDLE;
 VkDescriptorSetLayout g_brSetLayout = VK_NULL_HANDLE;
 VkDescriptorPool g_brPool = VK_NULL_HANDLE;
