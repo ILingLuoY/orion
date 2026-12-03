@@ -42,6 +42,28 @@ float cmapVn2(vec2 x, int p, uint seed)
                mix(cmapHash2(ivec2(i0.x, i1.y), seed), cmapHash2(ivec2(i1.x, i1.y), seed), u.x), u.y);
 }
 
+float evalCloudCovAt(vec2 uv, Gta6CloudParams p, out float outCell1, out float outCell2)
+{
+    vec2 warp = vec2(cmapVn2(uv * 3.0, 3, 19u) - 0.5, cmapVn2(uv * 3.0, 3, 47u) - 0.5) * 0.14;
+    vec2 wuv = uv + warp;
+
+    // Seamless integer-period macro weather front
+    float front = cmapVn2(wuv * 3.0, 3, 71u) * 0.52
+                + cmapVn2(wuv * 6.0, 6, 83u) * 0.30
+                + cmapVn2(wuv * 12.0, 12, 97u) * 0.18;
+
+    // Mesoscale cellular break-up that carves real open blue-sky channels between cloud clusters
+    outCell1 = cmapVn2(wuv * 7.0, 7, 131u);
+    outCell2 = cmapVn2(wuv * 14.0, 14, 173u);
+    float breakup = smoothstep(0.24, 0.76, outCell1 * 0.62 + outCell2 * 0.38);
+    float breakupMask = mix(1.0, breakup, clamp(p.clusterBreakup * 0.85, 0.0, 1.0));
+
+    float bias = (p.coverage - 0.46) * 1.05;
+    float gapBias = (p.weatherScale - 1.0) * 0.14;
+    float rawCov = clamp(smoothstep(0.28 - bias + gapBias, 0.82 - bias * 0.45 + gapBias * 0.4, front), 0.0, 0.95);
+    return clamp(rawCov * mix(0.0, 1.18, breakupMask), 0.0, 0.92);
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -54,27 +76,65 @@ void main()
     Gta6CloudParams p = gta6LoadCloudParams();
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 
-    vec2 warp = vec2(cmapVn2(uv * 3.0, 3, 19u) - 0.5, cmapVn2(uv * 3.0, 3, 47u) - 0.5) * 0.14;
-    vec2 wuv = uv + warp;
+    float cell1 = 0.0;
+    float cell2 = 0.0;
+    float cov = evalCloudCovAt(uv, p, cell1, cell2);
 
-    // Seamless integer-period macro weather front
-    float front = cmapVn2(wuv * 3.0, 3, 71u) * 0.52
-                + cmapVn2(wuv * 6.0, 6, 83u) * 0.30
-                + cmapVn2(wuv * 12.0, 12, 97u) * 0.18;
-
-    // Mesoscale cellular break-up that carves real open blue-sky channels between cloud clusters
-    float cell1 = cmapVn2(wuv * 7.0, 7, 131u);
-    float cell2 = cmapVn2(wuv * 14.0, 14, 173u);
-    float breakup = smoothstep(0.24, 0.76, cell1 * 0.62 + cell2 * 0.38);
-    float breakupMask = mix(1.0, breakup, clamp(p.clusterBreakup * 0.85, 0.0, 1.0));
-
-    float bias = (p.coverage - 0.46) * 1.05;
-    float gapBias = (p.weatherScale - 1.0) * 0.14;
-    float rawCov = clamp(smoothstep(0.28 - bias + gapBias, 0.82 - bias * 0.45 + gapBias * 0.4, front), 0.0, 0.95);
-    float cov = clamp(rawCov * mix(0.0, 1.18, breakupMask), 0.0, 0.92);
+    // Conservative 2D clear-sky safe-skip radius in weather-tile UV units
+    float skipFrac = 0.0;
+    if(cov <= 0.04)
+    {
+        bool nearCloud = false;
+        const float r1 = 0.011;
+        for(int k = 0; k < 8; ++k)
+        {
+            float ang = float(k) * (GTA6_PI * 0.25);
+            float cA, cB;
+            if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r1, p, cA, cB) > 0.04)
+            {
+                nearCloud = true;
+                break;
+            }
+        }
+        if(!nearCloud)
+        {
+            bool midCloud = false;
+            const float r2 = 0.024;
+            for(int k = 0; k < 8; ++k)
+            {
+                float ang = float(k) * (GTA6_PI * 0.25);
+                float cA, cB;
+                if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r2, p, cA, cB) > 0.04)
+                {
+                    midCloud = true;
+                    break;
+                }
+            }
+            if(midCloud)
+            {
+                skipFrac = 0.005;
+            }
+            else
+            {
+                bool farCloud = false;
+                const float r3 = 0.048;
+                for(int k = 0; k < 8; ++k)
+                {
+                    float ang = float(k) * (GTA6_PI * 0.25);
+                    float cA, cB;
+                    if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r3, p, cA, cB) > 0.04)
+                    {
+                        farCloud = true;
+                        break;
+                    }
+                }
+                skipFrac = farCloud ? 0.014 : 0.034;
+            }
+        }
+    }
 
     float towerBase = smoothstep(0.12, 0.88, cell1 * 0.70 + cell2 * 0.30);
     float topMod = mix(0.46, 1.16, pow(max(towerBase, 1.0e-4), 1.0 / clamp(p.profileCurve, 0.40, 2.20)));
     float ctype = clamp(p.cloudType * 0.75 + cov * 0.30, 0.0, 1.0);
-    imageStore(cloudMapOut, pixel, vec4(cov, ctype, topMod, smoothstep(0.02, 0.14, cov)));
+    imageStore(cloudMapOut, pixel, vec4(cov, ctype, topMod, skipFrac));
 }

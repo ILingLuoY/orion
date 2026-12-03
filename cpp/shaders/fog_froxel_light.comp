@@ -38,6 +38,16 @@ layout(set = 0, binding = 26) uniform sampler3D fogLightHistory;
 layout(set = 0, binding = 29) uniform sampler2D skyScatteringLut;
 layout(set = 0, binding = 31) uniform sampler2D skyTransmittanceLut;
 
+layout(std140, set = 0, binding = 35) uniform FogNeuralWeights
+{
+    uvec4 W0[16];
+    uvec4 b0[2];
+    uvec4 W1[32];
+    uvec4 b1[2];
+    uvec4 W2[8];
+    uvec4 b2;
+} fogNn;
+
 layout(push_constant) uniform FogFroxelPush
 {
     vec4 params; // x = layers, y = maxDistance, z = historyValid(0/1), w = cloudShadowValid(0/1)
@@ -48,6 +58,7 @@ layout(push_constant) uniform FogFroxelPush
 #include "sky_sun_common.glsl"
 #include "sky_model_common.glsl"
 #include "local_light_grid_common.glsl"
+#include "fog_neural_mlp_common.glsl"
 
 layout(std430, binding = 30, set = 0) readonly buffer FogDynamicLightBuffer
 {
@@ -55,8 +66,8 @@ layout(std430, binding = 30, set = 0) readonly buffer FogDynamicLightBuffer
     LocalLightGPU lights[];
 } fogDynamicLights;
 
-const float FOG_HAZE_ALBEDO           = 0.90;
-const float FOG_SHAFT_EXTINCTION_FRAC = 0.12;
+const float FOG_HAZE_ALBEDO           = 0.97;
+const float FOG_SHAFT_EXTINCTION_FRAC = 0.025;
 const float FOG_SUN_RAY_MAX_DIST      = 256.0;
 const float FOG_RAY_TMIN              = 0.01;
 const float FOG_CLOUD_SHADOW_EXTENT   = 512.0;
@@ -177,16 +188,12 @@ float fogTraceViewLineOfSight(vec3 camOrigin, vec3 viewDir, float tStart, float 
         gl_RayQueryCommittedIntersectionNoneEXT) ? 0.0 : 1.0;
 }
 
-// Cloud-gap transmittance from rt_cloud_shadow.comp (binding 14).
-float fogSampleCloudShadow(vec3 worldPos, vec3 cameraPos, vec3 lightDir)
+// Cloud-gap transmittance & overhead cloud coverage from rt_cloud_shadow.comp (binding 14).
+vec2 fogSampleCloudInfo(vec3 worldPos, vec3 cameraPos, vec3 lightDir, float cloudFogCoupling)
 {
-    if(pc.params.w < 0.5 || cam.cloudParams1.w < 0.5 || cam.cloudParams4.y < 0.5)
+    if(pc.params.w < 0.5 || cam.cloudParams1.w < 0.5)
     {
-        return 1.0;
-    }
-    if(lightDir.y <= 0.02)
-    {
-        return 1.0;
+        return vec2(1.0, 0.0);
     }
 
     const float cloudBottom = max(cam.cloudParams0.x, 1.0);
@@ -202,20 +209,34 @@ float fogSampleCloudShadow(vec3 worldPos, vec3 cameraPos, vec3 lightDir)
     const float edgeDist = max(abs(relXZ.x), abs(relXZ.y));
     if(edgeDist >= 1.0)
     {
-        return 1.0;
+        return vec2(1.0, 0.0);
     }
 
     const vec2 uv = relXZ * 0.5 + 0.5;
-    float rawTrans = textureLod(cloudShadowMap, uv, 0.0).r;
-
-    // Apply user cloud-gap strength & width controls (cloudParams4.zw).
-    const float gapStrength = clamp(cam.cloudParams4.z, 0.0, 4.0);
-    const float gapWidth = clamp(cam.cloudParams4.w, 0.0, 1.0);
-    float shaped = pow(clamp(rawTrans, 0.0, 1.0), max(gapStrength, 0.05));
-    shaped = smoothstep(clamp(0.45 * (1.0 - gapWidth), 0.0, 0.45), 1.0, shaped);
-
+    const vec2 rawRG = textureLod(cloudShadowMap, uv, 0.0).rg;
+    const float rawTrans = clamp(rawRG.r, 0.0, 1.0);
+    const float rawCov = clamp(rawRG.g, 0.0, 1.0);
     const float edgeFade = smoothstep(0.82, 1.0, edgeDist);
-    return mix(shaped, 1.0, edgeFade);
+
+    float sunTrans = 1.0;
+    if(lightDir.y > 0.02)
+    {
+        if(cam.cloudParams4.y >= 0.5)
+        {
+            const float gapStrength = clamp(cam.cloudParams4.z, 0.0, 4.0);
+            const float gapWidth = clamp(cam.cloudParams4.w, 0.0, 1.0);
+            float shaped = pow(rawTrans, max(gapStrength, 0.05));
+            shaped = smoothstep(clamp(0.45 * (1.0 - gapWidth), 0.0, 0.45), 1.0, shaped);
+            sunTrans = mix(shaped, 1.0, edgeFade);
+        }
+        else if(cloudFogCoupling > 0.001)
+        {
+            float overcastTrans = mix(1.0, rawTrans, clamp(cloudFogCoupling * 0.65, 0.0, 1.0));
+            sunTrans = mix(overcastTrans, 1.0, edgeFade);
+        }
+    }
+
+    return vec2(sunTrans, rawCov * (1.0 - edgeFade));
 }
 
 // Local lights scattering (torches, lanterns, lava) + moving dynamic lights when VolReSTIR is disabled.
@@ -786,7 +807,9 @@ void main()
         return;
     }
 
-    if(cam.cloudParams7.x < 0.5 || cam.waterSimState.w != 0u || coord.z >= segmentCount)
+    const bool fogOn = cam.cloudParams7.x >= 0.5;
+    const bool godRayOn = (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001);
+    if((!fogOn && !godRayOn) || cam.waterSimState.w != 0u || coord.z >= segmentCount)
     {
         imageStore(fogLightOut, coord, vec4(0.0));
         return;
@@ -904,6 +927,13 @@ void main()
 
             float sunVis = 0.0;
             const float goldenWeight = isSun ? (1.0 - smoothstep(0.0, 0.25, max(sunElevation, 0.0))) : 0.0;
+            const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
+                ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
+            const vec2 cloudInfo = fogSampleCloudInfo(fogPos, cameraPos, lightDir, cloudFogCoupling);
+            const float cloudVis = cloudInfo.x;
+            const float overheadCloudCov = cloudInfo.y;
+            const float cosTheta = dot(worldDir, lightDir);
+            const float sunTau = totalSigmaT * 18.0 / max(lightDir.y, 0.14);
 
             // 1) Direct Sun / Moon volumetric lighting with exact view LOS + sun RT occlusion.
             if(directEnergy > 1.0e-5 && lightDir.y > 0.01)
@@ -950,28 +980,35 @@ void main()
                     const float sunRayMax = clamp(
                         fogPos.y < 280.0 ? (280.0 - max(fogPos.y, -64.0)) / max(lightDir.y, 0.14) : 128.0,
                         96.0, FOG_SUN_RAY_MAX_DIST);
-                    geomVis = fogTraceVisibility(fogPos, lightDir, sunRayMax);
-                    const float cloudVis = fogSampleCloudShadow(fogPos, cameraPos, lightDir);
+                    const float visA = fogTraceVisibility(fogPos, lightDir, sunRayMax);
+                    if(shaftSigmaS > 1.0e-5 && dist < 190.0 && (segEnd - d0) > 0.35 &&
+                       cloudVis >= 0.08 && !(visA < 0.5 && dist > 110.0))
+                    {
+                        const float zOffsetB = fract(zOffset + 0.5);
+                        const float distB = mix(d0, segEnd, zOffsetB);
+                        const vec3 fogPosB = cameraPos + worldDir * distB;
+                        const float visB = fogTraceVisibility(fogPosB, lightDir, sunRayMax);
+                        geomVis = 0.5 * (visA + visB);
+                    }
+                    else
+                    {
+                        geomVis = visA;
+                    }
                     sunVis = geomVis * cloudVis;
 
                     // Physically-correct Beer-Lambert sun self-shadow transmittance (spectral at golden hour).
-                    const float sunTau = totalSigmaT * 36.0 / max(lightDir.y, 0.08);
                     const vec3 spectralExt = mix(vec3(1.0), vec3(0.78, 0.96, 1.26), goldenWeight * 0.85);
                     const vec3 sunSelfTrans1 = exp(-sunTau * spectralExt);
-                    const vec3 sunSelfTrans2 = exp(-sunTau * 0.42 * spectralExt);
 
-                    const float cosTheta = dot(worldDir, lightDir);
                     const float hazeDirectCoeff = hazeSigmaS * sunStrength * fogPhaseHaze(cosTheta, anisotropyG);
-                    const float shaftDirectCoeff = shaftSigmaS * fogPhaseShaft(cosTheta, anisotropyG) * 2.35;
-                    const float wrapCoeff = (hazeSigmaS * sunStrength * 0.30 + shaftSigmaS * 0.55) *
-                        fogPhaseShaftBroad(cosTheta, anisotropyG);
+                    const float shaftDirectCoeff = shaftSigmaS * fogPhaseShaft(cosTheta, anisotropyG) * 2.45;
 
                     inScatter += directColor * directEnergy * sunVis *
-                        (sunSelfTrans1 * (hazeDirectCoeff + shaftDirectCoeff) + sunSelfTrans2 * wrapCoeff);
+                        sunSelfTrans1 * (hazeDirectCoeff + shaftDirectCoeff);
                 }
             }
 
-            // 2) Sky Ambient In-Scattering: isotropic when occluded so forward Mie sun lobe never leaks through walls.
+            // 2) Sky Ambient In-Scattering + Neural Multi-Scattering (sun2, sun3p, sky, ground)
             float localSkyOpenness = skyOpenness;
 #if FOG_INDOOR_OCCLUSION_FIX
 #if FOG_SILHOUETTE_FIX
@@ -988,6 +1025,46 @@ void main()
                 }
             }
 #endif
+            const float neuralMsStrength = clamp(cam.fogExtrasParams.z, 0.0, 1.5);
+            vec4 fogMs = vec4(0.0, 0.0, 1.0, 0.0);
+            if(sampleVisibleFromCam && neuralMsStrength > 0.005 && totalScatter > 1.0e-5)
+            {
+                const float fogBandBottom = min(cam.cloudParams7.z, cam.cloudParams7.w);
+                const float fogBandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
+                const float hNorm = clamp((fogPos.y - fogBandBottom) / max(fogBandTop - fogBandBottom + 48.0, 64.0), 0.0, 1.0);
+                const vec4 in0 = vec4(
+                    1.0 - exp(-totalSigmaT * 80.0),
+                    hNorm,
+                    clamp(lightDir.y, 0.0, 1.0),
+                    clamp(cosTheta * 0.5 + 0.5, 0.0, 1.0));
+                const vec4 in1 = vec4(
+                    clamp(anisotropyG, 0.0, 0.92),
+                    clamp(cloudVis, 0.0, 1.0),
+                    clamp(localSkyOpenness, 0.0, 1.0),
+                    clamp(geomVis, 0.0, 1.0));
+                fogMs = evalFogMLP4(in0, in1);
+                if(!all(equal(fogMs, fogMs)))
+                {
+                    fogMs = vec4(0.0, 0.0, 1.0, 0.0);
+                }
+            }
+
+            if(sampleVisibleFromCam && directEnergy > 1.0e-5 && lightDir.y > 0.01)
+            {
+                const vec3 spectralExt = mix(vec3(1.0), vec3(0.78, 0.96, 1.26), goldenWeight * 0.85);
+                const vec3 sunSelfTrans2 = exp(-sunTau * 0.42 * spectralExt);
+                const float wrapCoeff = (hazeSigmaS * sunStrength * 0.30 + shaftSigmaS * 0.65) *
+                    fogPhaseShaftBroad(cosTheta, anisotropyG);
+                const float broadPhaseNorm = 4.0 * FOG_PI * fogPhaseShaftBroad(cosTheta, anisotropyG);
+                const float msBroad = (fogMs.x * broadPhaseNorm * 0.45 + fogMs.y * 0.55) * (1.0 / (4.0 * FOG_PI)) * 6.0;
+                const float openShadowGate = mix(geomVis, 1.0, clamp(localSkyOpenness, 0.0, 1.0) * 0.65);
+                const vec3 neuralSunMs = directColor * directEnergy * openShadowGate *
+                    (hazeSigmaS * sunStrength + shaftSigmaS * 0.65) * msBroad;
+                const vec3 legacySunMs = directColor * directEnergy * sunVis * sunSelfTrans2 * wrapCoeff;
+                inScatter += mix(legacySunMs, neuralSunMs, clamp(neuralMsStrength, 0.0, 1.0)) *
+                    max(neuralMsStrength, 1.0);
+            }
+
             const vec3 zenithInscatter = max(textureLod(skyScatteringLut,
                 skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
             const vec2 orthoXZ = dot(lightDir.xz, lightDir.xz) > 1.0e-6
@@ -1009,14 +1086,35 @@ void main()
                 skyAmbient = mix(isoSkyInscatter, dirSkyInscatter, sunVis);
 #endif
             }
-            // Rain shifts ambient toward cool overcast grey.
+            // Nighttime moon sky ambient & airglow floor so nighttime mist never collapses to black
+            const float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElevation);
+            const vec3 moonSkyAmbient = skyModelMoonColor(-moonDir0.y) *
+                (moonElev01 * moonDirectAmt * moonPhaseDim * 0.16);
+            const vec3 nightAmbientFloor = skyModelMoonColor(-0.35) *
+                (0.025 * nightness * skyModelMoonPhaseDim(cam.sssParams.z, 0.55));
+            skyAmbient += moonSkyAmbient + nightAmbientFloor;
+
+            // Rain + Cloud overcast shifts ambient toward cool overcast slate without darkening to soot.
             const float ambLuma = dot(skyAmbient, vec3(0.2126, 0.7152, 0.0722));
-            skyAmbient = mix(skyAmbient, vec3(ambLuma) * vec3(0.86, 0.90, 0.95), rain * 0.65);
+            skyAmbient = mix(skyAmbient, vec3(ambLuma) * vec3(0.88, 0.91, 0.96), rain * 0.65);
+            const float overcastWeight = overheadCloudCov * clamp(cloudFogCoupling, 0.0, 1.5);
+            skyAmbient = mix(skyAmbient, vec3(ambLuma) * vec3(0.86, 0.90, 0.97), clamp(overcastWeight * 0.45, 0.0, 0.60));
+            skyAmbient *= (1.0 - clamp(overcastWeight * 0.14, 0.0, 0.22));
 
             // Cave attenuation: outdoors = 1.0, deep underground = 0.10.
+            // Normalize fogMs.z against clear-sky baseline so skyOpenness & cloudVis are never double-counted.
             const float effectiveOpenness = max(localSkyOpenness, geomVis * 0.25);
             const float caveAmbientGate = mix(0.10, 1.0, effectiveOpenness);
-            inScatter += skyAmbient * (ambientStrength * 0.50 * caveAmbientGate * hazeSigmaS);
+            const float expectedClearSky = max(localSkyOpenness * mix(0.55, 1.0, cloudVis), 0.12);
+            const float relSkyDepth = clamp(fogMs.z / expectedClearSky, 0.78, 1.10);
+            const float skyTransfer = mix(1.0, relSkyDepth, clamp(neuralMsStrength, 0.0, 1.0));
+            inScatter += skyAmbient * (ambientStrength * 0.92 * caveAmbientGate * hazeSigmaS * skyTransfer);
+
+            if(sampleVisibleFromCam && directEnergy > 1.0e-5 && lightDir.y > 0.01 && neuralMsStrength > 0.005)
+            {
+                inScatter += directColor * directEnergy * max(lightDir.y, 0.0) * (0.32 / FOG_PI) *
+                    cloudVis * fogMs.w * (hazeSigmaS * 0.45 * caveAmbientGate * neuralMsStrength);
+            }
         }
         else if(isNether)
         {
@@ -1119,7 +1217,7 @@ void main()
                         -1.0, 1.0);
                     const float turnMotion = smoothstep(0.9995, 0.985, cosRot);
                     const float motion = clamp(max(smoothstep(1.2, 14.0, speed), turnMotion), 0.0, 1.0);
-                    float histWeight = mix(0.90, 0.56, motion);
+                    float histWeight = mix(0.92, 0.62, motion);
 #if FOG_EDGE_GHOST_FIX
                     // Full history rejection on steep extinction or bright->dark transitions (eliminates disocclusion lag).
                     const float sigmaDelta = abs(hist.a - currentVal.a) / max(currentVal.a + hist.a, 0.004);
@@ -1138,10 +1236,9 @@ void main()
                         ? (lumCur * 1.20 + 0.002)
                         : (lumCur * 1.65 + 0.015);
 #else
-                    // Reduce history weight if extinction jumped sharply (e.g. slider/weather change).
+                    // Smooth unbiased temporal EMA: let R3 jitter converge cleanly along beam edges.
                     const float sigmaDelta = abs(hist.a - currentVal.a) / max(currentVal.a + hist.a, 0.005);
                     histWeight *= mix(1.0, 0.35, smoothstep(0.35, 1.2, sigmaDelta));
-                    histWeight *= mix(0.25, 1.0, geomVis);
                     const float edgeDist = min(min(prevUv.x, 1.0 - prevUv.x), min(prevUv.y, 1.0 - prevUv.y));
                     histWeight *= smoothstep(0.002, 0.035, edgeDist);
                     histWeight *= clamp(cam.fogExtrasParams.w, 0.0, 1.0);
@@ -1149,9 +1246,7 @@ void main()
                     const float lumCur = dot(currentVal.rgb, vec3(0.2126, 0.7152, 0.0722));
                     const vec3 histRgb = max(hist.rgb, vec3(0.0));
                     const float lumHist = dot(histRgb, vec3(0.2126, 0.7152, 0.0722));
-                    const float maxAllowedLum = (geomVis < 0.5)
-                        ? (lumCur * 1.35 + 0.004)
-                        : max(lumCur * 3.5 + 0.04, 0.08);
+                    const float maxAllowedLum = max(lumCur * 5.0 + 0.06, 0.12);
 #endif
                     vec3 clampedHistRgb = histRgb;
                     if(lumHist > maxAllowedLum && lumHist > 1.0e-6)

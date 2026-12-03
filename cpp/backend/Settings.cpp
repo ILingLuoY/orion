@@ -652,21 +652,32 @@ bool cloudFarBandSplitActive() {
 }
 
 float cloudFarBandSplitDistance() {
-  // 分带距离（世界单位，沿射线）。ORION_CLOUD_FARBAND_SPLIT 可调，<=0
-  // 关闭分层。
-  static const float s_distance = []() -> float {
-    const char *raw = std::getenv("ORION_CLOUD_FARBAND_SPLIT");
+  // 分带水平距离（世界单位，默认 4500 m；0 = 全部进 RR）。
+  // ORION_CLOUD_FARBAND_SPLIT 若显式设置则覆盖 UI 值。
+  static const bool s_hasEnv =
+      (std::getenv("ORION_CLOUD_FARBAND_SPLIT") != nullptr);
+  if (s_hasEnv) {
+    static const float s_envDistance = []() -> float {
+      const char *raw = std::getenv("ORION_CLOUD_FARBAND_SPLIT");
+      const float value = static_cast<float>(std::atof(raw));
+      return value > 0.0f ? value : 0.0f;
+    }();
+    return s_envDistance;
+  }
 
-    if (raw == nullptr) {
-      return 320.0f;
-    }
-
-    const float value = static_cast<float>(std::atof(raw));
-
-    return value > 0.0f ? value : 0.0f;
-  }();
-
-  return s_distance;
+  return std::max(g_cloudFarBandSplitDistance.load(), 0.0f);
+}
+float effectiveFogFroxelMaxDistance() {
+  return std::clamp(g_fogMaxDistance.load(), 96.0f, 224.0f);
+}
+bool airVolumetricFogOrGodRayActive() {
+  if (g_cameraInWater.load() != 0u) {
+    return false;
+  }
+  const bool fogOn = g_fogEnabled.load();
+  const bool godRayOn =
+      g_godRayEnabled.load() && g_godRayIntensity.load() > 0.001f;
+  return fogOn || godRayOn;
 }
 float effectiveCloudFarFadeDistance() {
   const float base = g_cloudFarFadeDistance.load();
@@ -964,6 +975,8 @@ void populateHighCloudParams(float *params) {
   params[6] = g_planeCloudOctaves.load();
   params[7] = g_planeCloudFadeDistance.load();
   params[8] = g_planeCloudBrightness.load();
+  params[9] = std::min(std::max(g_cirrusHaloStrength.load(), 0.0f), 2.0f);
+  params[10] = std::min(std::max(g_cirrusMorphMix.load(), 0.0f), 1.0f);
 }
 
 // phi_fwd 多重散射漫射场 + MS 残量尾巴（2026-10-02）。4 个 lane 写到
@@ -1030,8 +1043,8 @@ void populateCloudShapeParams(float *params) {
 void populateCloudMoonParams(float *params) {
   params[0] = g_cloudMoonStrength.load();
   params[1] = g_cloudMoonPhase.load();
-  params[2] = 0.0f;
-  params[3] = 0.0f;
+  params[2] = std::min(std::max(g_cloudVirgaStrength.load(), 0.0f), 2.0f);
+  params[3] = std::min(std::max(g_cloudAlpenglowContrast.load(), 0.0f), 2.0f);
 }
 
 // 2026-10-22 UE 风格体积云八项。写 CameraUBO.ueCloudA / ueCloudB（偏移
@@ -1051,7 +1064,7 @@ void populateCloudShape2Params(float *params) {
   params[0] = g_cloudDetailScale.load();
   params[1] = g_cloudDetailContrast.load();
   params[2] = g_cloudProfileCurve.load();
-  params[3] = 0.0f;
+  params[3] = std::min(std::max(g_cloudDriftSpeedMul.load(), 0.0f), 3.0f);
 }
 
 // 参考重构（2026-10-02）#2~#7 五块。4 个 lane 各自写到对应的 CameraUBO 尾块
@@ -1084,11 +1097,11 @@ void populateCloudProfileParams(float *params) {
   params[0] = g_cloudProfileType.load();
   params[1] = g_cloudProfileTypeSpread.load();
   params[2] = g_godRayHistoryWeight.load();
-  params[3] = 0.0f;
+  params[3] = std::min(std::max(g_cloudFogCoupling.load(), 0.0f), 2.0f);
 }
 void populateCloudDetailParams(float *params) {
   params[0] = g_cloudWispyStrength.load();
-  params[1] = g_cloudWispyEdgeWidth.load();
+  params[1] = std::min(std::max(g_cloudConvectionSpeed.load(), 0.0f), 3.0f);
   params[2] = g_cloudWispyReach.load();
   params[3] = g_cloudWispyTopHeight.load();
 }
@@ -1110,7 +1123,7 @@ void populateFogExtrasParams(float *params) {
                   ? 0.0f
                   : (g_cloudFogLightDescriptorsReady.load() ? 1.0f : 0.0f);
   params[1] = g_fogGroundAnchorStrength.load();
-  params[2] = g_fogSkyAmbientStrength.load();
+  params[2] = std::min(std::max(g_fogNeuralMsStrength.load(), 0.0f), 1.5f);
   params[3] = g_fogTemporalJitterStrength.load();
 }
 

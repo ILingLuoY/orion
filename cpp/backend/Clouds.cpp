@@ -5,6 +5,13 @@
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
 #include "CloudFroxelNeuralWeights.h"
+#include "FogNeuralWeights.h"
+
+namespace
+{
+    VkBuffer g_fogNeuralMsWeightsBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory g_fogNeuralMsWeightsMemory = VK_NULL_HANDLE;
+}
 
 
 // -------------------------------------------------------------------------
@@ -1763,8 +1770,8 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     // =====================================================================
     const uint32_t baseFogW = g_rtOutputWidth > 0u ? g_rtOutputWidth : cloudWidth;
     const uint32_t baseFogH = g_rtOutputHeight > 0u ? g_rtOutputHeight : cloudHeight;
-    const uint32_t froxelWidth = std::clamp((baseFogW + 5u) / 6u, 96u, 240u);
-    const uint32_t froxelHeight = std::clamp((baseFogH + 5u) / 6u, 54u, 136u);
+    const uint32_t froxelWidth = std::clamp((baseFogW + 3u) / 4u, 128u, 320u);
+    const uint32_t froxelHeight = std::clamp((baseFogH + 3u) / 4u, 72u, 180u);
     g_fogFroxelWidth = froxelWidth;
     g_fogFroxelHeight = froxelHeight;
     createVolumeRestir3DImage(froxelWidth, froxelHeight, FOG_FROXEL_DEPTH,
@@ -1917,7 +1924,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     }
 
     // Bindings 0..34 (35 entries total).
-    VkDescriptorSetLayoutBinding renderBindings[35]{};
+    VkDescriptorSetLayoutBinding renderBindings[36]{};
     renderBindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     renderBindings[1] = { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
@@ -1997,10 +2004,13 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     // 34 = v5 Froxel Neural Light Field 1 (128x72x64 3D: msSky, msGround)
     renderBindings[34] = { 34u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    // 35 = Neural Volumetric Fog Multi-Scattering MLP Weights UBO (976 B)
+    renderBindings[35] = { 35u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo renderLayoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    renderLayoutInfo.bindingCount = 35u;
+    renderLayoutInfo.bindingCount = 36u;
     renderLayoutInfo.pBindings = renderBindings;
     check(vkCreateDescriptorSetLayout(g_device, &renderLayoutInfo, nullptr,
         &g_volumetricCloudRenderSetLayout), "volumetric cloud render set layout failed");
@@ -2084,7 +2094,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     // with safe headroom: 2 AS, 4 UBO, 28 samplers, 12 storage images, 3 SSBO.
     VkDescriptorPoolSize poolSizes[5] = {
         { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4u },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8u },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64u },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 20u },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u }
@@ -2461,6 +2471,23 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height)
     writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         g_volumetricCloudRenderSet, 34u, 0u, 1u,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &froxel1InitInfo, nullptr, nullptr };
+    if(g_fogNeuralMsWeightsBuffer == VK_NULL_HANDLE)
+    {
+        const FogNeuralWeightsUbo fogNnWeights = getTrainedFogNeuralWeights();
+        uploadDeviceLocalBufferOnce(
+            &fogNnWeights,
+            sizeof(FogNeuralWeightsUbo),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            g_fogNeuralMsWeightsBuffer,
+            g_fogNeuralMsWeightsMemory);
+    }
+    VkDescriptorBufferInfo fogNnWeightsInfo{ g_fogNeuralMsWeightsBuffer, 0u, sizeof(FogNeuralWeightsUbo) };
+    if(g_fogNeuralMsWeightsBuffer != VK_NULL_HANDLE)
+    {
+        writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_volumetricCloudRenderSet, 35u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &fogNnWeightsInfo, nullptr };
+    }
     writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         g_volumetricCloudResolveSet, 6u, 0u, 1u,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cloudResolvedDepthStorageInfo, nullptr, nullptr };
@@ -4297,7 +4324,7 @@ void recordFogFroxelPasses(VkCommandBuffer cmd)
 {
     ScopedVkDebugLabel fogFroxelLabel(cmd, "Fog-Froxel");
     fogProbeLog();
-    if(!g_fogEnabled.load() || g_cameraInWater.load() != 0u)
+    if(!airVolumetricFogOrGodRayActive())
     {
         return;
     }
@@ -4344,7 +4371,7 @@ void recordFogFroxelPasses(VkCommandBuffer cmd)
 
     const uint32_t froxelWidth = g_fogFroxelWidth;
     const uint32_t froxelHeight = g_fogFroxelHeight;
-    const float maxDistance = std::max(g_fogMaxDistance.load(), 16.0f);
+    const float maxDistance = effectiveFogFroxelMaxDistance();
 
     // Clear 3D temporal history once after creation/resize/settings change.
     bool historyValid = true;
@@ -4522,7 +4549,7 @@ void recordFogFroxelPasses(VkCommandBuffer cmd)
 // Pass 4: Full RT-resolution exact-depth apply of the integrated 3D froxel volume onto g_rtOutputImage.
 void recordFogScreenApply(VkCommandBuffer cmd)
 {
-    if(!g_fogEnabled.load() || g_cameraInWater.load() != 0u)
+    if(!airVolumetricFogOrGodRayActive())
     {
         return;
     }
@@ -4556,9 +4583,10 @@ void recordFogScreenApply(VkCommandBuffer cmd)
             1u, &sceneBarrier);
     }
 
-    const float maxDistance = std::max(g_fogMaxDistance.load(), 16.0f);
+    const float maxDistance = effectiveFogFroxelMaxDistance();
+    const float farVisScale = std::max(g_fogMaxDistance.load(), 64.0f);
     const float applyPush[4] = {
-        float(FOG_FROXEL_DEPTH), maxDistance, 0.0f, 0.0f };
+        float(FOG_FROXEL_DEPTH), maxDistance, farVisScale, 0.0f };
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fogScreenApplyPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
         g_fogScreenApplyPipelineLayout, 0u, 1u, &g_volumetricCloudRenderSet, 0u, nullptr);
@@ -5840,7 +5868,7 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
             preVolImageCount, preVolBarriers);
     }
 
-    const bool fogActive = g_fogEnabled.load() && g_cameraInWater.load() == 0u;
+    const bool fogActive = airVolumetricFogOrGodRayActive();
     updateCloudLocalLightDescriptors();
     syncCloudSkyLutDescriptor();
 
@@ -6824,6 +6852,10 @@ void destroyVolumetricCloudResources()
     if(g_fogFroxelIntegratedView) vkDestroyImageView(g_device, g_fogFroxelIntegratedView, nullptr);
     if(g_fogFroxelIntegratedImage) vkDestroyImage(g_device, g_fogFroxelIntegratedImage, nullptr);
     if(g_fogFroxelIntegratedMemory) vkFreeMemory(g_device, g_fogFroxelIntegratedMemory, nullptr);
+    if(g_fogNeuralMsWeightsBuffer) vkDestroyBuffer(g_device, g_fogNeuralMsWeightsBuffer, nullptr);
+    if(g_fogNeuralMsWeightsMemory) vkFreeMemory(g_device, g_fogNeuralMsWeightsMemory, nullptr);
+    g_fogNeuralMsWeightsBuffer = VK_NULL_HANDLE;
+    g_fogNeuralMsWeightsMemory = VK_NULL_HANDLE;
     g_fogFroxelLightPipeline = VK_NULL_HANDLE;
     g_fogFroxelLightPipelineLayout = VK_NULL_HANDLE;
     g_fogFroxelShadowView = VK_NULL_HANDLE;

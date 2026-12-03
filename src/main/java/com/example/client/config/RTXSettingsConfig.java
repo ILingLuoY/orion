@@ -1794,6 +1794,33 @@ public final class RTXSettingsConfig {
     private static int cloudResFloorPercent =
             85;
 
+    private static float cloudFarBandSplitDistance =
+            4500.0f;
+
+    private static float cloudFogCoupling =
+            1.0f;
+
+    private static float fogNeuralMsStrength =
+            1.0f;
+
+    private static float cirrusHaloStrength =
+            1.0f;
+
+    private static float cloudVirgaStrength =
+            1.0f;
+
+    private static float cloudAlpenglowContrast =
+            1.0f;
+
+    private static float cloudDriftSpeedMul =
+            1.0f;
+
+    private static float cloudConvectionSpeed =
+            1.0f;
+
+    private static float cirrusMorphMix =
+            0.35f;
+
     private static int cloudTemporalMode =
             1;
 
@@ -2028,6 +2055,134 @@ public final class RTXSettingsConfig {
         final int clamped = Math.max(0, Math.min(100, percent));
         if (cloudResFloorPercent != clamped) {
             cloudResFloorPercent = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudFarBandSplitDistance() {
+        return cloudFarBandSplitDistance;
+    }
+
+    public static synchronized void setCloudFarBandSplitDistance(
+            float distance
+    ) {
+        final float clamped = Float.isFinite(distance)
+                ? Math.max(0.0f, Math.min(20000.0f, distance))
+                : 4500.0f;
+        if (Float.compare(cloudFarBandSplitDistance, clamped) != 0) {
+            cloudFarBandSplitDistance = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudFogCoupling() {
+        return cloudFogCoupling;
+    }
+
+    public static synchronized void setCloudFogCoupling(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.0f;
+        if (Float.compare(cloudFogCoupling, clamped) != 0) {
+            cloudFogCoupling = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getFogNeuralMsStrength() {
+        return fogNeuralMsStrength;
+    }
+
+    public static synchronized void setFogNeuralMsStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(1.5f, value))
+                : 1.0f;
+        if (Float.compare(fogNeuralMsStrength, clamped) != 0) {
+            fogNeuralMsStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCirrusHaloStrength() {
+        return cirrusHaloStrength;
+    }
+
+    public static synchronized void setCirrusHaloStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.0f;
+        if (Float.compare(cirrusHaloStrength, clamped) != 0) {
+            cirrusHaloStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudVirgaStrength() {
+        return cloudVirgaStrength;
+    }
+
+    public static synchronized void setCloudVirgaStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.0f;
+        if (Float.compare(cloudVirgaStrength, clamped) != 0) {
+            cloudVirgaStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudAlpenglowContrast() {
+        return cloudAlpenglowContrast;
+    }
+
+    public static synchronized void setCloudAlpenglowContrast(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.0f;
+        if (Float.compare(cloudAlpenglowContrast, clamped) != 0) {
+            cloudAlpenglowContrast = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudDriftSpeedMul() {
+        return cloudDriftSpeedMul;
+    }
+
+    public static synchronized void setCloudDriftSpeedMul(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(3.0f, value))
+                : 1.0f;
+        if (Float.compare(cloudDriftSpeedMul, clamped) != 0) {
+            cloudDriftSpeedMul = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudConvectionSpeed() {
+        return cloudConvectionSpeed;
+    }
+
+    public static synchronized void setCloudConvectionSpeed(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(3.0f, value))
+                : 1.0f;
+        if (Float.compare(cloudConvectionSpeed, clamped) != 0) {
+            cloudConvectionSpeed = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCirrusMorphMix() {
+        return cirrusMorphMix;
+    }
+
+    public static synchronized void setCirrusMorphMix(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(1.0f, value))
+                : 0.35f;
+        if (Float.compare(cirrusMorphMix, clamped) != 0) {
+            cirrusMorphMix = clamped;
             markDirty();
         }
     }
@@ -3492,6 +3647,33 @@ public final class RTXSettingsConfig {
                 cloudResFloorPercent =
                         85;
 
+                cloudFarBandSplitDistance =
+                        4500.0f;
+
+                cloudFogCoupling =
+                        1.0f;
+
+                fogNeuralMsStrength =
+                        1.0f;
+
+                cirrusHaloStrength =
+                        1.0f;
+
+                cloudVirgaStrength =
+                        1.0f;
+
+                cloudAlpenglowContrast =
+                        1.0f;
+
+                cloudDriftSpeedMul =
+                        1.0f;
+
+                cloudConvectionSpeed =
+                        1.0f;
+
+                cirrusMorphMix =
+                        0.35f;
+
                 cloudTemporalMode =
                         1;
 
@@ -4182,6 +4364,60 @@ public final class RTXSettingsConfig {
                             ? 85
                             : Math.max(0, Math.min(100, data.cloudResFloorPercent));
 
+            cloudFarBandSplitDistance =
+                    (data.cloudFarBandSplitDistance == null ||
+                            !Float.isFinite(data.cloudFarBandSplitDistance))
+                            ? 4500.0f
+                            : Math.max(0.0f, Math.min(20000.0f, data.cloudFarBandSplitDistance));
+
+            cloudFogCoupling =
+                    (data.cloudFogCoupling == null ||
+                            !Float.isFinite(data.cloudFogCoupling))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudFogCoupling));
+
+            fogNeuralMsStrength =
+                    (data.fogNeuralMsStrength == null ||
+                            !Float.isFinite(data.fogNeuralMsStrength))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(1.5f, data.fogNeuralMsStrength));
+
+            cirrusHaloStrength =
+                    (data.cirrusHaloStrength == null ||
+                            !Float.isFinite(data.cirrusHaloStrength))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(2.0f, data.cirrusHaloStrength));
+
+            cloudVirgaStrength =
+                    (data.cloudVirgaStrength == null ||
+                            !Float.isFinite(data.cloudVirgaStrength))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudVirgaStrength));
+
+            cloudAlpenglowContrast =
+                    (data.cloudAlpenglowContrast == null ||
+                            !Float.isFinite(data.cloudAlpenglowContrast))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudAlpenglowContrast));
+
+            cloudDriftSpeedMul =
+                    (data.cloudDriftSpeedMul == null ||
+                            !Float.isFinite(data.cloudDriftSpeedMul))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(3.0f, data.cloudDriftSpeedMul));
+
+            cloudConvectionSpeed =
+                    (data.cloudConvectionSpeed == null ||
+                            !Float.isFinite(data.cloudConvectionSpeed))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(3.0f, data.cloudConvectionSpeed));
+
+            cirrusMorphMix =
+                    (data.cirrusMorphMix == null ||
+                            !Float.isFinite(data.cirrusMorphMix))
+                            ? 0.35f
+                            : Math.max(0.0f, Math.min(1.0f, data.cirrusMorphMix));
+
             cloudTemporalMode =
                     data.cloudTemporalMode == null
                             ? 1
@@ -4407,6 +4643,33 @@ public final class RTXSettingsConfig {
 
             cloudResFloorPercent =
                     0;
+
+            cloudFarBandSplitDistance =
+                    4500.0f;
+
+            cloudFogCoupling =
+                    1.0f;
+
+            fogNeuralMsStrength =
+                    1.0f;
+
+            cirrusHaloStrength =
+                    1.0f;
+
+            cloudVirgaStrength =
+                    1.0f;
+
+            cloudAlpenglowContrast =
+                    1.0f;
+
+            cloudDriftSpeedMul =
+                    1.0f;
+
+            cloudConvectionSpeed =
+                    1.0f;
+
+            cirrusMorphMix =
+                    0.35f;
 
             cloudTemporalMode =
                     2;
@@ -4797,6 +5060,33 @@ public final class RTXSettingsConfig {
 
             data.cloudResFloorPercent =
                     cloudResFloorPercent;
+
+            data.cloudFarBandSplitDistance =
+                    cloudFarBandSplitDistance;
+
+            data.cloudFogCoupling =
+                    cloudFogCoupling;
+
+            data.fogNeuralMsStrength =
+                    fogNeuralMsStrength;
+
+            data.cirrusHaloStrength =
+                    cirrusHaloStrength;
+
+            data.cloudVirgaStrength =
+                    cloudVirgaStrength;
+
+            data.cloudAlpenglowContrast =
+                    cloudAlpenglowContrast;
+
+            data.cloudDriftSpeedMul =
+                    cloudDriftSpeedMul;
+
+            data.cloudConvectionSpeed =
+                    cloudConvectionSpeed;
+
+            data.cirrusMorphMix =
+                    cirrusMorphMix;
 
             data.cloudTemporalMode =
                     cloudTemporalMode;
@@ -5258,6 +5548,33 @@ public final class RTXSettingsConfig {
                 null;
 
         Integer cloudResFloorPercent =
+                null;
+
+        Float cloudFarBandSplitDistance =
+                null;
+
+        Float cloudFogCoupling =
+                null;
+
+        Float fogNeuralMsStrength =
+                null;
+
+        Float cirrusHaloStrength =
+                null;
+
+        Float cloudVirgaStrength =
+                null;
+
+        Float cloudAlpenglowContrast =
+                null;
+
+        Float cloudDriftSpeedMul =
+                null;
+
+        Float cloudConvectionSpeed =
+                null;
+
+        Float cirrusMorphMix =
                 null;
 
         Integer cloudTemporalMode =

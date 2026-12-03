@@ -20,6 +20,7 @@ layout(set = 0, binding = 0) uniform CameraProperties
 
 layout(set = 0, binding = 5) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 7) uniform sampler2D terrainHeightMap;
+layout(set = 0, binding = 11) uniform sampler2D cloudAtlas;
 layout(rgba16f, set = 0, binding = 18) uniform writeonly image3D fogFroxelDensity;
 
 layout(push_constant) uniform FogFroxelPush
@@ -30,6 +31,7 @@ layout(push_constant) uniform FogFroxelPush
 #include "fog_froxel_common.glsl"
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
+#include "wind_common.glsl"
 
 #define TERRAIN_HEIGHT_CONSUMER 1
 #include "terrain_height.glsl"
@@ -43,8 +45,8 @@ layout(push_constant) uniform FogFroxelPush
 
 // Calibrated so UI density 1.0 = subtle depth haze, 2.5 = rich mist, 5+ = thick fog.
 const float FOG_HAZE_EXTINCTION_UNIT = 0.0028;
-const float FOG_SHAFT_AEROSOL_UNIT   = 0.0080;
-const float FOG_SHAFT_SCALE_HEIGHT   = 22.0;
+const float FOG_SHAFT_AEROSOL_UNIT   = 0.0090;
+const float FOG_SHAFT_SCALE_HEIGHT   = 28.0;
 const float FOG_SIGMA_CLAMP          = 0.25;
 
 shared float sTileMaxDist[4][4];
@@ -505,11 +507,15 @@ void main()
         return;
     }
 
+    const bool fogOn = cam.cloudParams7.x >= 0.5;
+    const bool godRayOn = (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001);
+    const bool anyVolActive = fogOn || godRayOn;
+
     // Last Z slice (layers - 1) is not a segment; Pass 3 stores [0..layers-1] boundaries.
 #if FOG_SILHOUETTE_FIX
     if(coord.z == segmentCount)
     {
-        if(cam.cloudParams7.x >= 0.5 && cam.waterSimState.w == 0u)
+        if(anyVolActive && cam.waterSimState.w == 0u)
         {
 #if FOG_EDGE_GHOST_FIX
             const float metaSky = float(sTileHasSky[gl_LocalInvocationID.x][gl_LocalInvocationID.y]);
@@ -528,13 +534,13 @@ void main()
         }
         return;
     }
-    if(cam.cloudParams7.x < 0.5 || cam.waterSimState.w != 0u || coord.z > segmentCount)
+    if(!anyVolActive || cam.waterSimState.w != 0u || coord.z > segmentCount)
     {
         imageStore(fogFroxelDensity, coord, vec4(0.0));
         return;
     }
 #else
-    if(cam.cloudParams7.x < 0.5 || cam.waterSimState.w != 0u || coord.z >= segmentCount)
+    if(!anyVolActive || cam.waterSimState.w != 0u || coord.z >= segmentCount)
     {
         imageStore(fogFroxelDensity, coord, vec4(0.0));
         return;
@@ -600,14 +606,16 @@ void main()
             fogPos, smoothGroundY, rawGroundY, groundValidWeight, hemiSkyOpenness);
     }
 
-    // 3D animated macro clumps for organic volumetric texture.
-    const vec3 windDrift = vec3(timeSec * 0.65, timeSec * 0.06, timeSec * 0.35);
-    float fbm = 0.5;
+    // Unified wind-driven macro modulation + 3D patchy clump fog (团雾).
+    const vec2 wDir = windDirXZ();
+    const float wSpd = max(windStrength(), 0.25);
+    const vec3 windDrift = vec3(wDir.x * timeSec * 1.15 * wSpd, timeSec * 0.05, wDir.y * timeSec * 1.15 * wSpd);
+    float fbmMacro = 0.5;
     if(shapeStrength > 0.001)
     {
-        fbm = fogFbm3D((fogPos + windDrift) * (1.0 / 42.0));
+        fbmMacro = fogFbm3D((fogPos + windDrift * 0.65) * (1.0 / 84.0));
     }
-    const float shapeMod = clamp(1.0 + (fbm - 0.5) * (1.15 * shapeStrength), 0.20, 2.20);
+    const float shapeMod = clamp(1.0 + (fbmMacro - 0.5) * (0.95 * shapeStrength), 0.30, 1.95);
 
     float hazeSigmaT = 0.0;
     float shaftSigmaS = 0.0;
@@ -655,58 +663,107 @@ void main()
         const float heightProfile = outerDecay * mix(1.0, innerThinning, 0.85) *
             mix(1.0, 1.0 + 0.45 * valleyPool, groundAnchor * groundValidWeight);
 
-        hazeSigmaT = effectiveDensity * FOG_HAZE_EXTINCTION_UNIT *
-            rainMul * dawnFactor * heightProfile * shapeMod;
-
-        // Ground-clinging rolling mist (godRayParams1 + fogOpticsParams.x).
-        if(cam.godRayParams1.x >= 0.5 && groundValidWeight > 0.01)
+        if(fogOn)
         {
-            const float mistLayerH = clamp(cam.godRayParams1.y, 0.25, 8.0) * 4.5;
-            const float mistExtinction = max(cam.godRayParams1.z, 0.0);
-            const float mistMaxDist = clamp(cam.godRayParams1.w, 8.0, 128.0);
-            const float mistSpeed = max(cam.godRayParams2.z, 0.0);
-            const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
-            const float mistWeather = clamp(rain * 1.15 + morningWeight * 0.40, 0.0, 1.0);
+            const float nearRamp = smoothstep(6.0, 56.0, dist);
+            const float farHandoff = 1.0 - smoothstep(maxDistance * 0.68, maxDistance * 0.98, dist);
 
-            if(mistExtinction > 0.001 && mistWeather > 0.01 && dist < mistMaxDist)
+            // Cloud -> Fog condensation & cloud-base merging (zero extra pass)
+            const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
+                ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
+            float localCloudCov = 0.0;
+            float cloudHumid = 1.0;
+            if(cloudFogCoupling > 0.001)
             {
-                const float hAboveGround = fogPos.y - rawGroundY;
-                if(hAboveGround > -2.0 && hAboveGround < mistLayerH * 3.0)
+                const float wTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+                const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+                const vec2 cUv = (fogPos.xz - cam.cloudParams3.xy - wDir * (12.0 * driftMul * windStrength() * timeSec)) / wTile + 0.5;
+                localCloudCov = clamp(textureLod(cloudAtlas, cUv, 0.0).r, 0.0, 1.0);
+                cloudHumid = 1.0 + cloudFogCoupling * 0.45 * localCloudCov * (1.0 + 0.30 * rain);
+            }
+
+            // Layer A1: Thin near-air veil (keeps foreground crisp while preserving atmospheric depth)
+            const float baseVeilSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.24) *
+                rainMul * dawnFactor * heightProfile * nearRamp * farHandoff;
+
+            // Layer A2: 3D wind-advected domain-warped patchy clump fog (团雾)
+            float clumpSigmaT = 0.0;
+            if(shapeStrength > 0.01 && effectiveDensity > 0.001)
+            {
+                const vec3 pClump = (fogPos + windDrift) * vec3(1.0 / 48.0, 1.0 / 22.0, 1.0 / 48.0);
+                const float warp = (fogValueNoise3D(pClump * 0.85 + vec3(7.3, 1.9, -5.1)) - 0.5) * 0.65;
+                const float clumpRaw = fogFbm3D(pClump + vec3(warp, warp * 0.25, -warp));
+                const float clumpPocket = smoothstep(0.42, 0.78, clumpRaw);
+                const float clumpHeight = mix(heightProfile, valleyPool, 0.55 * groundValidWeight);
+                const float clumpNearGate = smoothstep(8.0, 32.0, dist);
+                clumpSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 1.15) *
+                    shapeStrength * rainMul * dawnFactor * cloudHumid * clumpHeight * clumpPocket *
+                    clumpNearGate * farHandoff;
+            }
+
+            // Cloud-base mist merging when fog approaches cloudBottom
+            float cloudBaseMist = 0.0;
+            if(cloudFogCoupling > 0.001 && localCloudCov > 0.08)
+            {
+                const float cloudBottom = max(cam.cloudParams0.x, 96.0);
+                const float dToCloudBase = fogPos.y - cloudBottom;
+                if(dToCloudBase > -110.0 && dToCloudBase < 64.0)
                 {
-                    const float hProfile = exp(-max(hAboveGround, 0.0) / max(mistLayerH, 0.5)) *
-                        smoothstep(-2.0, 0.25, hAboveGround);
-                    const float distFade = 1.0 - smoothstep(mistMaxDist * 0.55, mistMaxDist, dist);
-                    const vec3 advectPos = fogPos * 0.085 + vec3(timeSec * mistSpeed * 0.45, 0.0, timeSec * mistSpeed * 0.20);
-                    const float curlOffset = (fogValueNoise3D(advectPos * 1.3 + vec3(4.1, 0.0, -7.3)) - 0.5) * curlStrength;
-                    const float mistNoise = fogFbm3D(advectPos + vec3(curlOffset, 0.0, -curlOffset));
-                    const float mistWisps = smoothstep(0.28, 0.82, mistNoise);
-                    hazeSigmaT += mistExtinction * 0.012 * mistWeather *
-                        hProfile * distFade * mistWisps * groundValidWeight;
+                    const float zBell = exp(-pow((dToCloudBase + 16.0) / 48.0, 2.0));
+                    cloudBaseMist = zBell * localCloudCov * cloudFogCoupling *
+                        effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.75) * nearRamp * farHandoff;
+                }
+            }
+
+            hazeSigmaT = baseVeilSigmaT + clumpSigmaT + cloudBaseMist;
+
+            // Layer A3: Ground-clinging rolling mist (godRayParams1 + fogOpticsParams.x).
+            if(cam.godRayParams1.x >= 0.5 && groundValidWeight > 0.01)
+            {
+                const float mistLayerH = clamp(cam.godRayParams1.y, 0.25, 8.0) * 4.5;
+                const float mistExtinction = max(cam.godRayParams1.z, 0.0);
+                const float mistMaxDist = clamp(cam.godRayParams1.w, 8.0, 128.0);
+                const float mistSpeed = max(cam.godRayParams2.z, 0.0);
+                const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
+                const float mistWeather = clamp(rain * 1.15 + morningWeight * 0.45 + 0.15 * clamp(shapeStrength, 0.0, 1.0) + 0.15 * localCloudCov * cloudFogCoupling, 0.0, 1.0);
+
+                if(mistExtinction > 0.001 && mistWeather > 0.01 && dist < mistMaxDist)
+                {
+                    const float hAboveGround = fogPos.y - rawGroundY;
+                    if(hAboveGround > -2.0 && hAboveGround < mistLayerH * 3.0)
+                    {
+                        const float hProfile = exp(-max(hAboveGround, 0.0) / max(mistLayerH, 0.5)) *
+                            smoothstep(-2.0, 0.25, hAboveGround);
+                        const float distFade = 1.0 - smoothstep(mistMaxDist * 0.55, mistMaxDist, dist);
+                        const vec3 advectPos = fogPos * 0.085 + vec3(wDir.x * timeSec * mistSpeed * 0.45, 0.0, wDir.y * timeSec * mistSpeed * 0.45);
+                        const float curlOffset = (fogValueNoise3D(advectPos * 1.3 + vec3(4.1, 0.0, -7.3)) - 0.5) * curlStrength;
+                        const float mistNoise = fogFbm3D(advectPos + vec3(curlOffset, 0.0, -curlOffset));
+                        const float mistWisps = smoothstep(0.28, 0.82, mistNoise);
+                        hazeSigmaT += mistExtinction * 0.012 * mistWeather * cloudHumid *
+                            hProfile * distFade * mistWisps * groundValidWeight * farHandoff;
+                    }
                 }
             }
         }
 
-        // Decoupled Volumetric Light (Shaft) Aerosol Medium:
-        // Driven independently by fogSunStrength (cloudParams8.y), anchored to
-        // smoothed local ground height with tight scale height -> crisp diagonal sunbeams
-        // even with light haze, and ZERO overhead vertical pillars in open sky!
-        const float sunStrength = max(cam.cloudParams8.y, 0.0);
-        if(sunStrength > 0.001)
+        // Decoupled Silky Volumetric Light (Shaft) Aerosol Medium:
+        // Driven by godRayEnabled & godRayIntensity independently of fogEnabled,
+        // smooth macro flow (zero grainy 15-block mottling).
+        if(godRayOn)
         {
+            const float godRayIntensity = clamp(cam.godRayParams0.w, 0.0, 4.0);
+            const float sunStrength = max(cam.cloudParams8.y, 0.0);
+            const float shaftDrive = godRayIntensity *
+                (fogOn ? mix(0.65, 1.35, clamp(sunStrength * 0.5, 0.0, 1.0)) : 1.0);
             const float shaftGroundY = mix(bandTop, smoothGroundY, groundValidWeight);
             const float aboveShaftGround = max(fogPos.y - shaftGroundY, 0.0);
             const float shaftHeightProfile = exp(-aboveShaftGround / FOG_SHAFT_SCALE_HEIGHT);
-            // Smoothly soften sharp shafts in heavy rain (overcast rain is diffuse mist).
-            const float rainShaftFade = 1.0 - rain * 0.72;
-            float wisp = fbm;
-            if(shapeStrength > 0.001 && dist < 140.0)
-            {
-                wisp = fogValueNoise3D((fogPos + windDrift * 1.4) * (1.0 / 15.0));
-            }
-            const float shaftTexture = mix(1.0, mix(0.72, 1.32, fbm * 0.65 + wisp * 0.35),
-                clamp(shapeStrength * 0.55, 0.0, 1.0));
-            shaftSigmaS = sunStrength * FOG_SHAFT_AEROSOL_UNIT *
-                shaftHeightProfile * rainShaftFade * shaftTexture;
+            const float rainShaftFade = 1.0 - rain * 0.68;
+            const float shaftDistEnv = smoothstep(3.0, 14.0, dist) *
+                (1.0 - smoothstep(maxDistance * 0.78, maxDistance * 0.99, dist));
+            const float macroFlow = mix(0.90, 1.10, fbmMacro);
+            shaftSigmaS = shaftDrive * FOG_SHAFT_AEROSOL_UNIT *
+                shaftHeightProfile * rainShaftFade * shaftDistEnv * macroFlow;
         }
 
         // Hemisphere sky openness: suppresses cave ambient leak without skylight pillar artifacts.
@@ -714,14 +771,20 @@ void main()
     }
     else if(isNether)
     {
-        hazeSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 1.35) * shapeMod;
+        if(fogOn)
+        {
+            hazeSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 1.35) * shapeMod;
+        }
         skyOpenness = 1.0;
     }
     else if(isEnd)
     {
-        const float endHeightFade = exp(-abs(fogPos.y - 64.0) / 90.0);
-        hazeSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.90) *
-            mix(0.35, 1.0, endHeightFade) * shapeMod;
+        if(fogOn)
+        {
+            const float endHeightFade = exp(-abs(fogPos.y - 64.0) / 90.0);
+            hazeSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.90) *
+                mix(0.35, 1.0, endHeightFade) * shapeMod;
+        }
         skyOpenness = 1.0;
     }
 

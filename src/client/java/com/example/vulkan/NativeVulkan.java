@@ -466,6 +466,54 @@ public final class NativeVulkan {
 
     public static native int getCloudResFloorPercent();
 
+    /** 远云脱离 RR 水平距离（格 = 米，0 = 全部进 RR）。 */
+    public static native boolean setCloudFarBandSplitDistance(
+            float distance
+    );
+
+    public static native float getCloudFarBandSplitDistance();
+
+    /** 云与体积雾物理联动强度（0 = 关，1 = 默认，2 = 强）。 */
+    public static native boolean setCloudFogCoupling(
+            float value
+    );
+
+    public static native float getCloudFogCoupling();
+
+    /** 神经体积雾多散射强度（0 = 旧近似，1 = 物理默认，1.5 = 增强）。 */
+    public static native boolean setFogNeuralMsStrength(
+            float value
+    );
+
+    public static native float getFogNeuralMsStrength();
+
+    /** 卷云冰晶 22° 日晕 / 幻日强度（0 = 关，1 = 默认，2 = 增强）。 */
+    public static native boolean setCirrusHaloStrength(
+            float value
+    );
+
+    public static native float getCirrusHaloStrength();
+
+    /** 云底雨幡强度（0 = 关，1 = 默认，2 = 强）。 */
+    public static native boolean setCloudVirgaStrength(float value);
+    public static native float getCloudVirgaStrength();
+
+    /** 高空火烧云顶底色差（0 = 关，1 = 默认，2 = 强）。 */
+    public static native boolean setCloudAlpenglowContrast(float value);
+    public static native float getCloudAlpenglowContrast();
+
+    /** 体积云飘移速度倍率（0 = 静止，1 = 默认，3 = 3倍）。 */
+    public static native boolean setCloudDriftSpeedMul(float value);
+    public static native float getCloudDriftSpeedMul();
+
+    /** 体积云垂直翻涌演化速度（0 = 静止，1 = 默认，3 = 3倍）。 */
+    public static native boolean setCloudConvectionSpeed(float value);
+    public static native float getCloudConvectionSpeed();
+
+    /** 高空卷云形态混合（0 = 纯丝状，0.35 = 默认混合，1 = 鱼鳞卷积云）。 */
+    public static native boolean setCirrusMorphMix(float value);
+    public static native float getCirrusMorphMix();
+
     /** 云分帧渲染模式：0 = 全像素(原画) / 1 = 1/2棋盘 / 2 = 1/4四帧(最快)。 */
     public static native boolean setCloudTemporalMode(
             int mode
@@ -2100,6 +2148,51 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getCloudResFloorPercent()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud res floor");
+        }
+        if(!setCloudFarBandSplitDistance(
+                RTXSettingsConfig.getCloudFarBandSplitDistance()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud far band split distance");
+        }
+        if(!setCloudFogCoupling(
+                RTXSettingsConfig.getCloudFogCoupling()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud fog coupling");
+        }
+        if(!setFogNeuralMsStrength(
+                RTXSettingsConfig.getFogNeuralMsStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore fog neural MS strength");
+        }
+        if(!setCirrusHaloStrength(
+                RTXSettingsConfig.getCirrusHaloStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cirrus halo strength");
+        }
+        if(!setCloudVirgaStrength(
+                RTXSettingsConfig.getCloudVirgaStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud virga strength");
+        }
+        if(!setCloudAlpenglowContrast(
+                RTXSettingsConfig.getCloudAlpenglowContrast()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud alpenglow contrast");
+        }
+        if(!setCloudDriftSpeedMul(
+                RTXSettingsConfig.getCloudDriftSpeedMul()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud drift speed mul");
+        }
+        if(!setCloudConvectionSpeed(
+                RTXSettingsConfig.getCloudConvectionSpeed()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud convection speed");
+        }
+        if(!setCirrusMorphMix(
+                RTXSettingsConfig.getCirrusMorphMix()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cirrus morph mix");
         }
         if(!setCloudTemporalMode(
                 RTXSettingsConfig.getCloudTemporalMode()

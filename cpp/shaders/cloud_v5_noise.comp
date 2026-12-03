@@ -38,8 +38,8 @@ vec3 nGrad3(ivec3 p, uint seed)
 
 int nWrapM(int a, int p)
 {
-    int r = a % p;
-    return r < 0 ? r + p : r;
+    uint u = uint(a + p * 1048576);
+    return int(u % uint(p));
 }
 
 float nPerlin3(vec3 x, int period, uint seed)
@@ -116,7 +116,14 @@ void main()
         float wf = nWorleyPuff(uvw * 4.0, 4, 71u) * 0.625
                  + nWorleyPuff(uvw * 8.0, 8, 89u) * 0.25
                  + nWorleyPuff(uvw * 16.0, 16, 107u) * 0.125;
-        imageStore(baseVolume, id, vec4(pf, wf, 0.0, 1.0));
+        // .b = high-contrast billowing cauliflower lobes, .a = anvil/high-altitude stretched streaks
+        float bfRaw = nWorleyPuff(uvw * 6.0, 6, 137u) * 0.55
+                    + nWorleyPuff(uvw * 12.0, 12, 163u) * 0.30
+                    + nWorleyPuff(uvw * 24.0, 24, 193u) * 0.15;
+        float bf = pow(clamp(bfRaw, 0.0, 1.0), 0.72);
+        float sf = nPerlin3(vec3(uvw.x * 3.0, uvw.y * 6.0, uvw.z * 3.0), 6, 229u) * 0.65
+                 + nPerlin3(vec3(uvw.x * 6.0, uvw.y * 12.0, uvw.z * 6.0), 12, 251u) * 0.35;
+        imageStore(baseVolume, id, vec4(pf, wf, bf, sf));
         return;
     }
 }

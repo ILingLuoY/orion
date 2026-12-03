@@ -24,7 +24,8 @@ const float GTA6_WIND_BASE_SPEED = 12.0;
 
 vec2 gta6WindOffsetXZ(float timeSec)
 {
-    return windDirXZ() * (GTA6_WIND_BASE_SPEED * windStrength() * timeSec);
+    float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+    return windDirXZ() * (GTA6_WIND_BASE_SPEED * driftMul * windStrength() * timeSec);
 }
 
 struct Gta6CloudParams
@@ -55,6 +56,10 @@ struct Gta6CloudParams
     float profileCurve;
     float wispyStrength;
     float powderEffect;
+    float virgaStrength;
+    float alpenglowContrast;
+    float driftSpeedMul;
+    float convectionSpeed;
     vec2 anchorXZ;
     float timeSec;
     int viewSteps;
@@ -89,6 +94,10 @@ Gta6CloudParams gta6LoadCloudParams()
     p.profileCurve = clamp(cam.cloudShape2Params.z > 0.05 ? cam.cloudShape2Params.z : 1.15, 0.35, 2.5);
     p.wispyStrength = clamp(cam.cloudDetailParams.x, 0.0, 2.0);
     p.powderEffect = clamp(cam.cloudLightParams2.x, 0.0, 2.0);
+    p.virgaStrength = clamp(cam.cloudMoonParams.z, 0.0, 2.0);
+    p.alpenglowContrast = clamp(cam.cloudMoonParams.w, 0.0, 2.0);
+    p.driftSpeedMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+    p.convectionSpeed = clamp(cam.cloudDetailParams.y, 0.0, 3.0);
     p.anchorXZ = cam.cloudParams3.xy;
     p.timeSec = max(uintBitsToFloat(cam.padding), 0.0);
     p.viewSteps = int(clamp(cam.cloudParams2.x, 32.0, 96.0));
@@ -185,8 +194,13 @@ float gta6SampleDensity(
         return 0.0;
     }
 
-    // Uncompressed high-coverage dynamic range (eliminates flat blob clumping)
-    float baseShape = gta6Remap01(b.r, (1.0 - b.g) * 0.48, 0.94) * hg;
+    // Height-stratified billowing cauliflower domes (base.b) + anvil/wispy tops (base.a)
+    float billowHeight = smoothstep(0.10, 0.34, outH01) * (1.0 - smoothstep(0.76, 0.98, outH01));
+    float anvilHeight = smoothstep(0.60, 0.94, outH01) * smoothstep(0.32, 0.85, cmap.g);
+    float billowPuff = mix(b.g, max(b.g, b.b * 1.08), 0.58 * billowHeight);
+    float bodyNoise = mix(b.r, b.a, 0.34 * anvilHeight);
+
+    float baseShape = gta6Remap01(bodyNoise, (1.0 - billowPuff) * 0.46, 0.92) * hg;
     float shaped = gta6Remap01(baseShape, 1.0 - cov * 0.92, 1.0);
     if(shaped <= 0.005)
     {
@@ -196,13 +210,16 @@ float gta6SampleDensity(
     float density = shaped;
     if(!simpleMode && p.erosionStrength > 0.01)
     {
-        vec3 dPos = vec3(pXZ.x, hMeters, pXZ.y);
+        float convectY = p.timeSec * (2.5 * p.convectionSpeed);
+        vec3 dPos = vec3(pXZ.x, hMeters - convectY, pXZ.y);
         float dTile = GTA6_DETAIL_TILE / p.noiseScale;
         vec4 dn = textureLod(detailTex, dPos / dTile, max(detailMip, 0.0));
-        vec3 curl = (dn.gba - 0.5) * (40.0 + 70.0 * p.wispyStrength);
+        float curlAmp = (38.0 + 72.0 * p.wispyStrength) * mix(0.75, 1.35, smoothstep(0.55, 0.95, outH01));
+        vec3 curl = (dn.gba - 0.5) * curlAmp;
         float hf = textureLod(detailTex, (dPos + curl) / dTile, max(detailMip, 0.0)).r;
-        float erodeMask = smoothstep(0.0, 0.18, outH01) * (1.0 - shaped * mix(0.62, 0.44, clamp(p.wispyStrength * 0.5, 0.0, 1.0)));
-        density = gta6Remap01(shaped, (1.0 - hf) * ((0.28 + 0.12 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
+        float hfRounded = mix(hf, pow(max(hf, 1.0e-4), 0.78), billowHeight * 0.65);
+        float erodeMask = smoothstep(0.05, 0.24, outH01) * (1.0 - shaped * mix(0.62, 0.44, clamp(p.wispyStrength * 0.5, 0.0, 1.0)));
+        density = gta6Remap01(shaped, (1.0 - hfRounded) * ((0.26 + 0.12 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
     }
 
     // Gentle halo trim + linear volumetric body (no S-curve paper-cut cliff)
@@ -214,7 +231,13 @@ float gta6SampleDensity(
 
     float ramp = mix(0.85, 1.45, smoothstep(0.0, 0.28, outH01));
     float distFade = 1.0 - smoothstep(p.viewDistance * 0.72, p.viewDistance, length(posAlt - camAlt));
-    return density * ramp * distFade * p.sigmaT;
+    float finalDensity = density * ramp * distFade * p.sigmaT;
+    if(p.virgaStrength > 0.01 && (p.rain > 0.15 || p.thunder > 0.15) && outH01 < 0.24 && cov > 0.42)
+    {
+        float virgaMask = smoothstep(0.24, 0.02, outH01) * smoothstep(0.42, 0.78, cov) * clamp(max(p.rain, p.thunder), 0.0, 1.0);
+        finalDensity += virgaMask * p.virgaStrength * 0.22 * smoothstep(0.30, 0.80, b.a) * distFade * p.sigmaT;
+    }
+    return finalDensity;
 }
 
 // ---- World-Space 2-Cascade Toroidal Clipmap (96 x 48 x 96: Cascade 0 [0..23] @ 160m, Cascade 1 [24..47] @ 640m) ----
@@ -268,7 +291,7 @@ void gta6SampleWorldClipmap(
     {
         float farFade = smoothstep(0.92, 1.0, edge1);
         outL0 = mix(outL0, vec4(1.0, 0.04, 0.14, 0.0), farFade);
-        outL1 = mix(outL1, vec4(mix(0.35, 0.70, hClamped), 0.35, 0.0, 0.0), farFade);
+        outL1 = mix(outL1, vec4(mix(0.35, 0.70, hClamped), 0.35, 0.50, 0.25), farFade);
     }
 }
 
@@ -291,8 +314,8 @@ vec4 gta6ComputeV5Phases(float cosTheta, float silverSpread, float phaseFloor)
 {
     float p1 = gta6EvalDualHG(cosTheta, 0.72, -0.42, 0.62);
     float p2 = gta6EvalDualHG(cosTheta, 0.48, -0.28, 0.50);
-    float backBias = 1.0 + 0.38 * smoothstep(0.15, -0.85, cosTheta);
-    float p3p = GTA6_INV_4PI * 2.15 * backBias;
+    float backBias = 1.0 + 0.30 * smoothstep(0.15, -0.85, cosTheta);
+    float p3p = GTA6_INV_4PI * 1.32 * backBias;
     float silverG = clamp(mix(0.82, 0.91, clamp(silverSpread * 0.5, 0.0, 1.0)), 0.78, 0.92);
     float pSilver = gta6HG(cosTheta, silverG);
     return vec4(max(p1, phaseFloor), max(p2, phaseFloor), max(p3p, phaseFloor), pSilver);

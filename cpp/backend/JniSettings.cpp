@@ -1032,6 +1032,213 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCloudResFloorPerc
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudFarBandSplitDistance(
+    JNIEnv*,
+    jclass,
+    jfloat distance)
+{
+    const float requested = static_cast<float>(distance);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 20000.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudFarBandSplitDistance.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudFarBandSplitDistance(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudFarBandSplitDistance.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudFogCoupling(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudFogCoupling.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudFogCoupling(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudFogCoupling.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setFogNeuralMsStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 1.5f)
+    {
+        return JNI_FALSE;
+    }
+    g_fogNeuralMsStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getFogNeuralMsStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_fogNeuralMsStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCirrusHaloStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cirrusHaloStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCirrusHaloStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cirrusHaloStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudVirgaStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudVirgaStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudVirgaStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudVirgaStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudAlpenglowContrast(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudAlpenglowContrast.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudAlpenglowContrast(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudAlpenglowContrast.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudDriftSpeedMul(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 3.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudDriftSpeedMul.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudDriftSpeedMul(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudDriftSpeedMul.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudConvectionSpeed(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 3.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudConvectionSpeed.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudConvectionSpeed(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudConvectionSpeed.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCirrusMorphMix(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 1.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cirrusMorphMix.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCirrusMorphMix(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cirrusMorphMix.load());
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudTemporalMode(
     JNIEnv*,
     jclass,

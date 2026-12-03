@@ -19,6 +19,58 @@ float cirrusHG(float cosTheta, float g)
     return (1.0 - g2) / (4.0 * CIRRUS_PI * denom * sqrt(denom));
 }
 
+float cirrusAsymHalo(float theta, float thetaPeak)
+{
+    float d = theta - thetaPeak;
+    float sigma = (d < 0.0) ? 0.011 : 0.032;
+    float z = d / sigma;
+    return exp(-0.5 * z * z);
+}
+
+vec3 cirrusIceCrystalPhaseRGB(
+    float cosTheta,
+    float lightElev,
+    vec3 direction,
+    float cirrusAmount,
+    float rain,
+    float haloStrength,
+    bool isSun)
+{
+    float basePhase =
+        0.52 * cirrusHG(cosTheta, 0.84) +
+        0.36 * cirrusHG(cosTheta, 0.42) +
+        0.12 * cirrusHG(cosTheta, -0.18);
+
+    float theta = acos(clamp(cosTheta, -1.0, 1.0));
+    float haloGate =
+        smoothstep(0.04, 0.28, cirrusAmount) *
+        (1.0 - smoothstep(0.62, 0.95, cirrusAmount)) *
+        smoothstep(isSun ? 0.02 : 0.04, isSun ? 0.16 : 0.18, lightElev) *
+        (1.0 - rain) *
+        clamp(haloStrength, 0.0, 2.0);
+
+    vec3 haloRGB = vec3(
+        cirrusAsymHalo(theta, 0.3760),
+        cirrusAsymHalo(theta, 0.3812),
+        cirrusAsymHalo(theta, 0.3892));
+
+    vec3 sundogRGB = vec3(0.0);
+    if(isSun)
+    {
+        float sundogSun = smoothstep(0.01, 0.10, lightElev) * (1.0 - smoothstep(0.28, 0.48, lightElev));
+        float sundogElev = exp(-pow((direction.y - lightElev) / 0.045, 2.0));
+        float sundogAng = exp(-pow((theta - 0.405) / 0.035, 2.0));
+        sundogRGB = vec3(1.18, 1.00, 0.78) * (sundogSun * sundogElev * sundogAng * 0.45);
+    }
+    else
+    {
+        // Cool-silver 22 deg lunar ice halo at night
+        haloRGB = vec3(dot(haloRGB, vec3(0.30, 0.59, 0.11))) * vec3(0.86, 0.92, 1.06) * 0.55;
+    }
+
+    return vec3(basePhase) + (haloRGB * 0.32 + sundogRGB) * haloGate;
+}
+
 bool cirrusIntersectSphere(vec3 origin, vec3 dir, vec3 center, float radius, out float t)
 {
     vec3 oc = origin - center;
@@ -48,6 +100,8 @@ vec4 sampleCirrusV5(
     float pixelAngle,
     float sunsetWarmth,
     float maxSceneDist,
+    bool sunIsDirectLight,
+    float lightningFlash,
     out float outDistance)
 {
     outDistance = 1.0e6;
@@ -113,8 +167,14 @@ vec4 sampleCirrusV5(
     float baseFreq = 0.000065 / scale;
     float baseLod = clamp(log2(max(t * max(pixelAngle, 1.0e-4) * baseFreq * 96.0, 1.0)), 0.0, 5.0);
 
-    // Macro patch mask (avoids covering the entire sky uniformly)
-    float macroMask = textureLod(cloudAtlas, (hitPos.xz + wind * 0.4) * (baseFreq * 0.14), 0.0).r;
+    // Macro patch mask (avoids covering the entire sky uniformly) & morphology selector
+    vec4 macroS = textureLod(cloudAtlas, (hitPos.xz + wind * 0.4) * (baseFreq * 0.14), 0.0);
+    float macroMask = macroS.r;
+    float morphMix = clamp(cam.highCloudParams2.z, 0.0, 1.0);
+    float autoMackerel = smoothstep(0.52, 0.82, macroS.g) * 0.85;
+    float mackerelMask = clamp(
+        mix(autoMackerel, 1.0, clamp((morphMix - 0.35) / 0.65, 0.0, 1.0)) * smoothstep(0.0, 0.35, morphMix),
+        0.0, 1.0);
     float regionMask = smoothstep(1.0 - coverage * 1.15, 1.0 - coverage * 0.35 + 0.20, macroMask);
     if(regionMask <= 0.005)
     {
@@ -125,12 +185,15 @@ vec4 sampleCirrusV5(
     vec2 curlSample = textureLod(cloudWorley, vec3(pAligned * (baseFreq * 0.85), 0.31), baseLod).rg * 2.0 - 1.0;
     vec2 pWarped = pAligned * baseFreq + curlSample * 0.065;
 
-    // Fast 3-fetch dual-channel wispy filament FBM (preserves mare's tail silhouette at ~half cost)
+    // Dual-morphology ice-cloud FBM: silky fibratus/uncinus filaments + cirrocumulus mackerel ripples
     vec2 shearStep = vec2(curlSample.y, -curlSample.x) * 0.04 + vec2(0.17, 0.31);
     vec2 q0 = pWarped;
-    float s0 = textureLod(baseTex, vec3(q0.x, 0.43, q0.y), baseLod).r;
-    float f0 = 1.0 - abs(s0 * 2.0 - 1.0);
-    float fbm = 0.55 * mix(s0, f0 * f0, 0.65);
+    vec4 s0 = textureLod(baseTex, vec3(q0.x, 0.43, q0.y), baseLod);
+    float fil0 = mix(s0.r, s0.a, 0.58);
+    float f0 = 1.0 - abs(fil0 * 2.0 - 1.0);
+    float wave = 0.5 + 0.5 * sin(pWarped.x * 38.0 + curlSample.x * 3.2);
+    float mac0 = s0.b * mix(0.65, 1.15, wave);
+    float fbm = 0.55 * mix(mix(fil0, f0 * f0, 0.65), mac0, mackerelMask * 0.62);
     float wSum = 0.55;
 
     if(octaves >= 2)
@@ -142,7 +205,7 @@ vec4 sampleCirrusV5(
         fbm += 0.264 * mix(s1.r, f1 * f1, 0.65);
         wSum += 0.264;
 
-        if(octaves >= 3)
+        if(octaves >= 3 && baseLod < 2.2)
         {
             vec2 q2 = q1 * 2.15 + shearStep;
             vec2 s2 = textureLod(cloudWorley, vec3(q2.x * 0.9, 0.57, q2.y * 0.9),
@@ -163,7 +226,8 @@ vec4 sampleCirrusV5(
     fbm /= max(wSum, 1.0e-4);
 
     float thresh = mix(0.76, 0.32, coverage * regionMask);
-    float cirrusAmount = smoothstep(thresh, thresh + 0.26, fbm) * regionMask * distFade;
+    float veil = smoothstep(0.32, 0.78, s0.r) * regionMask * 0.18 * coverage;
+    float cirrusAmount = clamp((smoothstep(thresh, thresh + 0.26, fbm) * regionMask + veil * (1.0 - 0.5 * mackerelMask)) * distFade, 0.0, 1.0);
     if(cirrusAmount <= 0.002)
     {
         return vec4(0.0, 0.0, 0.0, 1.0);
@@ -177,28 +241,61 @@ vec4 sampleCirrusV5(
     }
     outDistance = t;
 
-    // Cirrus stays sunlit even a few degrees after ground sunset -> rich peach/coral/crimson wisps
-    float highSunVis = smoothstep(-0.13, 0.04, sunElevation);
-    float twilightPeak = smoothstep(-0.13, -0.02, sunElevation) * (1.0 - smoothstep(0.02, 0.24, sunElevation));
-    vec3 afterglowColor = mix(
-        vec3(1.00, 0.42, 0.26),
-        vec3(0.96, 0.34, 0.46),
-        smoothstep(-0.12, 0.02, -sunElevation)
-    );
-    vec3 baseSunCol = max(directSunColor, vec3(0.02));
-    vec3 cirrusSunColor = mix(baseSunCol, max(baseSunCol, afterglowColor * 1.35),
-        twilightPeak * clamp(sunsetWarmth, 0.0, 2.0));
+    // Curved-Earth high-altitude solar persistence & Earth-shadow twilight sweep (day vs night decoupled)
+    float hitSunCos = dot(lightDir, localUp);
+    float highSunVis = sunIsDirectLight
+        ? smoothstep(-0.095, 0.025, hitSunCos)
+        : smoothstep(-0.04, 0.06, hitSunCos);
+    vec3 baseSunCol = max(directSunColor, vec3(sunIsDirectLight ? 0.02 : 0.004));
+    vec3 cirrusSunColor = baseSunCol;
+    if(sunIsDirectLight || sunElevation > -0.14)
+    {
+        float twilightPeak = smoothstep(-0.11, -0.015, hitSunCos) * (1.0 - smoothstep(0.03, 0.22, hitSunCos));
+        if(!sunIsDirectLight)
+        {
+            twilightPeak *= smoothstep(-0.14, -0.05, sunElevation);
+        }
+        vec3 goldCol = vec3(1.00, 0.72, 0.38);
+        vec3 coralCol = vec3(1.00, 0.44, 0.28);
+        vec3 crimsonCol = vec3(0.92, 0.30, 0.44);
+        vec3 afterglowColor = mix(goldCol, coralCol, smoothstep(0.04, -0.02, hitSunCos));
+        afterglowColor = mix(afterglowColor, crimsonCol, smoothstep(-0.02, -0.085, hitSunCos));
+        cirrusSunColor = mix(baseSunCol, max(baseSunCol, afterglowColor * 1.35),
+            twilightPeak * clamp(sunsetWarmth, 0.0, 2.0));
+    }
+    else
+    {
+        cirrusSunColor = baseSunCol * vec3(0.84, 0.91, 1.06);
+    }
+
+    // 1-tap sun-ward directional self-shadowing for crisp sunlit leading edges
+    float sunShadow = 1.0;
+    if(cirrusAmount > 0.04 && t < 80000.0 && highSunVis > 0.02)
+    {
+        vec2 qSun = q0 + vec2(dot(lightDir.xz, windDir) * 0.28, dot(lightDir.xz, perpDir) * 1.15) * (baseFreq * 950.0);
+        float sunDensity = textureLod(baseTex, vec3(qSun.x, 0.43, qSun.y), min(baseLod + 0.6, 5.0)).r;
+        sunShadow = exp(-max(sunDensity - 0.30, 0.0) * (1.15 * densityKnob));
+    }
 
     float cosTheta = clamp(dot(direction, lightDir), -1.0, 1.0);
-    float phase = mix(cirrusHG(cosTheta, 0.72), cirrusHG(cosTheta, -0.20), 0.25);
-    float sunIncidence = smoothstep(-0.08, 0.25, dot(lightDir, localUp));
+    float haloStrength = cam.highCloudParams2.y;
+    float activeLightElev = sunIsDirectLight ? sunElevation : lightDir.y;
+    vec3 phaseRGB = cirrusIceCrystalPhaseRGB(cosTheta, activeLightElev, direction, cirrusAmount, rain, haloStrength, sunIsDirectLight);
+    float sunIncidence = smoothstep(-0.10, 0.22, hitSunCos);
 
     // Self-extinction through thin ice crystals stays subtle so cirrus remains luminous
     float selfTrans = exp(-cirrusAmount * 0.45);
-    vec3 directLit = cirrusSunColor * highSunVis * sunIncidence * (0.14 + phase * 0.55) * selfTrans * mix(1.0, 0.35, rain);
-    vec3 ambientLit = mix(skyZenithColor, skyRayColor, 0.45) * (0.40 + 0.25 * selfTrans);
+    vec3 directLit = cirrusSunColor * highSunVis * sunIncidence * (0.12 + phaseRGB * 0.58) * sunShadow * selfTrans * mix(1.0, 0.35, rain);
+    vec3 ambientBase = mix(skyZenithColor, skyRayColor, 0.45);
+    vec3 twilightShadowTint = (sunIsDirectLight || sunElevation > -0.14)
+        ? mix(vec3(1.0), vec3(0.86, 0.78, 1.05), smoothstep(0.06, -0.06, hitSunCos) * (1.0 - sunShadow * 0.6))
+        : vec3(0.88, 0.93, 1.05);
+    vec3 ambientLit = ambientBase * twilightShadowTint * (0.38 + 0.26 * selfTrans);
+    vec3 lightningLit = vec3(0.55, 0.68, 1.00) * (lightningFlash * 0.18 * selfTrans);
 
-    vec3 radiance = (directLit + ambientLit) * brightness;
+    vec3 radiance = (directLit + ambientLit + lightningLit) * brightness;
+    float aerialMix = (1.0 - exp(-t / max(fadeDistance * 1.35, 18000.0))) * 0.45;
+    radiance = mix(radiance, skyRayColor, aerialMix);
     // Premultiply alpha & preserve crisp atmospheric integration into distant sky
     vec3 finalRgb = radiance * alpha;
     float finalTrans = 1.0 - alpha;

@@ -400,6 +400,15 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
     private boolean pendingCloudFadeFollowsRrMode;
 
     private int pendingCloudResFloorPercent;
+    private float pendingCloudFarBandSplitDistance;
+    private float pendingCloudFogCoupling;
+    private float pendingFogNeuralMsStrength;
+    private float pendingCirrusHaloStrength;
+    private float pendingCloudVirgaStrength;
+    private float pendingCloudAlpenglowContrast;
+    private float pendingCloudDriftSpeedMul;
+    private float pendingCloudConvectionSpeed;
+    private float pendingCirrusMorphMix;
     private int pendingCloudTemporalMode;
     private float pendingCloudClusterBreakup;
     private float pendingCloudOnlineResidual;
@@ -759,6 +768,24 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         this.pendingPlaneCloudBrightness = planeCloud.brightness();
         this.pendingCloudResFloorPercent =
                 RTXSettingsConfig.getCloudResFloorPercent();
+        this.pendingCloudFarBandSplitDistance =
+                RTXSettingsConfig.getCloudFarBandSplitDistance();
+        this.pendingCloudFogCoupling =
+                RTXSettingsConfig.getCloudFogCoupling();
+        this.pendingFogNeuralMsStrength =
+                RTXSettingsConfig.getFogNeuralMsStrength();
+        this.pendingCirrusHaloStrength =
+                RTXSettingsConfig.getCirrusHaloStrength();
+        this.pendingCloudVirgaStrength =
+                RTXSettingsConfig.getCloudVirgaStrength();
+        this.pendingCloudAlpenglowContrast =
+                RTXSettingsConfig.getCloudAlpenglowContrast();
+        this.pendingCloudDriftSpeedMul =
+                RTXSettingsConfig.getCloudDriftSpeedMul();
+        this.pendingCloudConvectionSpeed =
+                RTXSettingsConfig.getCloudConvectionSpeed();
+        this.pendingCirrusMorphMix =
+                RTXSettingsConfig.getCirrusMorphMix();
         this.pendingCloudTemporalMode =
                 RTXSettingsConfig.getCloudTemporalMode();
         this.pendingCloudClusterBreakup =
@@ -1322,6 +1349,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         this.addOptionRow(cloudSlider("云渲染清晰度 (RR 远带)", 0, 100, 5,
                 pendingCloudResFloorPercent, "%.0f%% (0=自动50%%)",
                 value -> pendingCloudResFloorPercent = (int) Math.round(value)));
+        this.addOptionRow(cloudSliderWithZero("远云脱离 RR 距离", 0, 20000, 250,
+                pendingCloudFarBandSplitDistance, "%.0f 格", "全部进RR",
+                value -> pendingCloudFarBandSplitDistance = (float) value));
         this.addOptionRow(CycleButton.builder(
                         mode -> Component.literal(switch(mode) {
                             case 0 -> "全像素 (原生)";
@@ -1373,6 +1403,21 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         this.addOptionRow(cloudSlider("晚霞暖色增强", 0.0, 2.0, 0.05,
                 pendingCloudSunsetWarmth, "%.2f",
                 value -> pendingCloudSunsetWarmth = (float) value));
+        this.addOptionRow(cloudSlider("云直射太阳光强度", 0.0, 3.0, 0.05,
+                pendingCloudSunlightStrength, "%.2f",
+                value -> pendingCloudSunlightStrength = (float) value));
+        this.addOptionRow(cloudSlider("云环境天光强度", 0.25, 2.0, 0.05,
+                pendingPowderStrength, "%.2f",
+                value -> pendingPowderStrength = (float) value));
+        this.addOptionRow(cloudSlider("夜间月光云亮度", 0.0, 3.0, 0.05,
+                moonStrength, "%.2f",
+                value -> moonStrength = (float) value));
+        this.addOptionRow(cloudSlider("高空火烧云顶底色差", 0.0, 2.0, 0.05,
+                pendingCloudAlpenglowContrast, "%.2f",
+                value -> pendingCloudAlpenglowContrast = (float) value));
+        this.addOptionRow(cloudSlider("云底雨幡强度", 0.0, 2.0, 0.05,
+                pendingCloudVirgaStrength, "%.2f",
+                value -> pendingCloudVirgaStrength = (float) value));
         this.flushOptionRow();
 
         this.addOptionRow(this.cloudAdvancedToggle());
@@ -1395,6 +1440,21 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
             this.addOptionRow(cloudSlider("卷云亮度", 0.0, 3.0, 0.05,
                     pendingPlaneCloudBrightness, "%.2f",
                     value -> pendingPlaneCloudBrightness = (float) value));
+            this.addOptionRow(cloudSlider("卷云冰晶日晕强度", 0.0, 2.0, 0.05,
+                    pendingCirrusHaloStrength, "%.2f",
+                    value -> pendingCirrusHaloStrength = (float) value));
+            this.addOptionRow(cloudSlider("卷云密度", 0.10, 2.50, 0.05,
+                    pendingPlaneCloudDensity, "%.2f",
+                    value -> pendingPlaneCloudDensity = (float) value));
+            this.addOptionRow(cloudSlider("卷云高度偏移", 800.0, 8000.0, 200.0,
+                    pendingPlaneCloudHeightOffset, "%.0f 格",
+                    value -> pendingPlaneCloudHeightOffset = (float) value));
+            this.addOptionRow(cloudSlider("卷云形态（丝状 ↔ 鱼鳞）", 0.0, 1.0, 0.05,
+                    pendingCirrusMorphMix, "%.2f",
+                    value -> pendingCirrusMorphMix = (float) value));
+            this.addOptionRow(cloudSlider("卷云飘移风速", 0.0, 4.0, 0.05,
+                    pendingPlaneCloudSpeed, "%.2f",
+                    value -> pendingPlaneCloudSpeed = (float) value));
             this.flushOptionRow();
 
             this.addSectionHeader("体积云 · 细节与多散射");
@@ -1419,6 +1479,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
             this.addOptionRow(cloudSlider("云距上限", 4000.0, 60000.0, 1000.0,
                     pendingCloudViewDistance, "%.0f 格",
                     value -> pendingCloudViewDistance = (float) value));
+            this.addOptionRow(cloudSlider("云飘移速度倍率", 0.0, 3.0, 0.05,
+                    pendingCloudDriftSpeedMul, "%.2f",
+                    value -> pendingCloudDriftSpeedMul = (float) value));
+            this.addOptionRow(cloudSlider("云翻涌演化速度", 0.0, 3.0, 0.05,
+                    pendingCloudConvectionSpeed, "%.2f",
+                    value -> pendingCloudConvectionSpeed = (float) value));
             this.flushOptionRow();
         }
 
@@ -1480,16 +1546,31 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 .withValues(false, true)
                 .create(Component.literal("体积雾"),
                         (button, enabled) -> this.pendingFogEnabled = enabled));
+        this.addOptionRow(CycleButton.builder(
+                        enabled -> Component.literal(enabled ? "开" : "关"),
+                        this.pendingGodRayEnabled)
+                .withValues(false, true)
+                .create(Component.literal("体积光柱"),
+                        (button, enabled) -> this.pendingGodRayEnabled = enabled));
         this.addOptionRow(cloudSlider("雾密度基准 (VFOG_DENSITY_BASE)", 0.00, 100.00, 0.50,
                 pendingFogDensity, "%.2f", value -> pendingFogDensity = (float) value));
         this.addOptionRow(cloudSlider("雾太阳前向散射", 0.00, 4.00, 0.05,
                 pendingFogSunStrength, "%.2f", value -> pendingFogSunStrength = (float) value));
-        this.addOptionRow(cloudSlider("雾最远作用距离", 64, 1024, 32,
+        this.addOptionRow(cloudSlider("雾作用距离 / 远雾能见度", 64, 1024, 32,
                 pendingFogMaxDistance, "%.0f 格", value -> pendingFogMaxDistance = (float) value));
         this.addOptionRow(cloudSlider("晨雾增强（峰值倍率）", 1.0, 3.0, 0.05,
                 pendingFogDawnBoost, "%.2f 倍", value -> pendingFogDawnBoost = (float) value));
         this.addOptionRow(cloudSlider("体积光柱强度", 0.0, 3.0, 0.05,
                 pendingGodRayIntensity, "%.2f", value -> pendingGodRayIntensity = (float) value));
+        this.addOptionRow(cloudSlider("团雾强度（3D 团块）", 0.0, 2.0, 0.05,
+                pendingFogShapeStrength, "%.2f",
+                value -> pendingFogShapeStrength = (float) value));
+        this.addOptionRow(cloudSlider("云雾联动强度", 0.0, 2.0, 0.05,
+                pendingCloudFogCoupling, "%.2f",
+                value -> pendingCloudFogCoupling = (float) value));
+        this.addOptionRow(cloudSlider("神经体积雾多散射", 0.0, 1.5, 0.05,
+                pendingFogNeuralMsStrength, "%.2f",
+                value -> pendingFogNeuralMsStrength = (float) value));
         this.addOptionRow(this.fogAdvancedToggle());
         this.flushOptionRow();
 
@@ -1506,13 +1587,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 pendingFogRainBoost, "%.2f 倍", value -> pendingFogRainBoost = (float) value));
         this.addOptionRow(cloudSlider("近处留白距离", 0, 64, 2,
                 pendingFogStartDistance, "%.0f 格", value -> pendingFogStartDistance = (float) value));
-        this.addOptionRow(cloudSlider("太阳取样点（性能）", 1, 8, 1,
-                pendingFogSunSteps, "%.0f", value -> pendingFogSunSteps = (int) Math.round(value)));
-        // 2026-11-16：主体积雾原本是纯解析指数 ⇒ 一层均匀灰膜（形态噪声只服务
-        // 1 格厚的贴地雾，且被降雨门控）。这两个旋钮分别控制大团块起伏和晨雾峰值。
-        this.addOptionRow(cloudSlider("雾形态（大团块起伏）", 0.0, 2.0, 0.05,
-                pendingFogShapeStrength, "%.2f",
-                value -> pendingFogShapeStrength = (float) value));
 
         // 2026-11-10：贴地薄雾 → 平流雾（rolling advection ground fog）。
         // 参数仍是 godRayParams1 四车道 + godRayParams2.z 的速度；
@@ -1553,20 +1627,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         this.addOptionRow(cloudSlider("雾色偏 蓝（远雾偏蓝）", 0.5, 1.5, 0.05,
                 pendingFogTintB, "%.2f",
                 value -> pendingFogTintB = (float) value));
-
-        this.addOptionRow(CycleButton.builder(
-                        enabled -> Component.literal(enabled ? "开" : "关"),
-                        this.pendingGodRayEnabled)
-                .withValues(false, true)
-                .create(Component.literal("水下体积光"),
-                        (button, enabled) -> this.pendingGodRayEnabled = enabled));
-        this.addOptionRow(cloudSlider("体积光采样步数（性能）", 4, 48, 2,
-                pendingGodRaySteps, "%.0f", value -> pendingGodRaySteps = (int) Math.round(value)));
-        this.addOptionRow(cloudSlider("体积光云影采样（性能）", 1, 6, 1,
-                pendingGodRayOcclusionSamples, "%.0f", value -> pendingGodRayOcclusionSamples = (int) Math.round(value)));
-        this.addOptionRow(cloudSlider("体积光时间重投影", 0.00, 0.95, 0.05,
-                pendingGodRayReprojection, "%.2f",
-                value -> pendingGodRayReprojection = (float) value));
         this.flushOptionRow();
         }
 
@@ -2998,6 +3058,87 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         } else {
             this.pendingCloudResFloorPercent =
                     NativeVulkan.getCloudResFloorPercent();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudFarBandSplitDistance(
+                this.pendingCloudFarBandSplitDistance)) {
+            RTXSettingsConfig.setCloudFarBandSplitDistance(
+                    this.pendingCloudFarBandSplitDistance);
+        } else {
+            this.pendingCloudFarBandSplitDistance =
+                    NativeVulkan.getCloudFarBandSplitDistance();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudFogCoupling(
+                this.pendingCloudFogCoupling)) {
+            RTXSettingsConfig.setCloudFogCoupling(
+                    this.pendingCloudFogCoupling);
+        } else {
+            this.pendingCloudFogCoupling =
+                    NativeVulkan.getCloudFogCoupling();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setFogNeuralMsStrength(
+                this.pendingFogNeuralMsStrength)) {
+            RTXSettingsConfig.setFogNeuralMsStrength(
+                    this.pendingFogNeuralMsStrength);
+        } else {
+            this.pendingFogNeuralMsStrength =
+                    NativeVulkan.getFogNeuralMsStrength();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCirrusHaloStrength(
+                this.pendingCirrusHaloStrength)) {
+            RTXSettingsConfig.setCirrusHaloStrength(
+                    this.pendingCirrusHaloStrength);
+        } else {
+            this.pendingCirrusHaloStrength =
+                    NativeVulkan.getCirrusHaloStrength();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudVirgaStrength(
+                this.pendingCloudVirgaStrength)) {
+            RTXSettingsConfig.setCloudVirgaStrength(
+                    this.pendingCloudVirgaStrength);
+        } else {
+            this.pendingCloudVirgaStrength =
+                    NativeVulkan.getCloudVirgaStrength();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudAlpenglowContrast(
+                this.pendingCloudAlpenglowContrast)) {
+            RTXSettingsConfig.setCloudAlpenglowContrast(
+                    this.pendingCloudAlpenglowContrast);
+        } else {
+            this.pendingCloudAlpenglowContrast =
+                    NativeVulkan.getCloudAlpenglowContrast();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudDriftSpeedMul(
+                this.pendingCloudDriftSpeedMul)) {
+            RTXSettingsConfig.setCloudDriftSpeedMul(
+                    this.pendingCloudDriftSpeedMul);
+        } else {
+            this.pendingCloudDriftSpeedMul =
+                    NativeVulkan.getCloudDriftSpeedMul();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudConvectionSpeed(
+                this.pendingCloudConvectionSpeed)) {
+            RTXSettingsConfig.setCloudConvectionSpeed(
+                    this.pendingCloudConvectionSpeed);
+        } else {
+            this.pendingCloudConvectionSpeed =
+                    NativeVulkan.getCloudConvectionSpeed();
+            allApplied = false;
+        }
+        if(!NativeVulkan.isLoaded() || NativeVulkan.setCirrusMorphMix(
+                this.pendingCirrusMorphMix)) {
+            RTXSettingsConfig.setCirrusMorphMix(
+                    this.pendingCirrusMorphMix);
+        } else {
+            this.pendingCirrusMorphMix =
+                    NativeVulkan.getCirrusMorphMix();
             allApplied = false;
         }
         if(!NativeVulkan.isLoaded() || NativeVulkan.setCloudTemporalMode(

@@ -4585,7 +4585,7 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
     push.minRoughness = 0.02f;
     push.normalFalloff = 1.0f;
     push.farCloudDistance = farCloudEnabled ? farCloudDistance : 0.0f;
-    push.fogMaxDistance = fogGuideActive ? std::max(g_fogMaxDistance.load(), 16.0f) : 0.0f;
+    push.fogMaxDistance = fogGuideActive ? effectiveFogFroxelMaxDistance() : 0.0f;
     push.fogLayers = fogGuideActive ? float(FOG_FROXEL_DEPTH) : 0.0f;
     vkCmdPushConstants(cmd, g_rrGuideRelaxPipelineLayout,
         VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);

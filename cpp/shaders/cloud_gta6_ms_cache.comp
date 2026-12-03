@@ -27,7 +27,7 @@ layout(std140, set = 0, binding = 6) uniform CloudFroxelNeuralWeights
     uvec4 b0[4];
     uvec4 W1[128];
     uvec4 b1[4];
-    uvec4 W2[16];
+    uvec4 W2[24];
     uvec4 b2;
 } nn;
 
@@ -85,7 +85,7 @@ void main()
     if(mapCov <= 0.005)
     {
         imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(1.0, 0.02, 0.05, 0.0));
-        imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(mix(0.47, 0.61, h01), mix(0.52, 0.32, h01), 0.0, 0.0));
+        imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(mix(0.47, 0.61, h01), mix(0.52, 0.32, h01), 0.50, 0.15));
         return;
     }
 
@@ -98,10 +98,13 @@ void main()
     float t1Far;
     gta6ExtractNeuralFeatures(posAlt, h01, camAlt, lDir, p, cloudMapTex, baseTex, detailTex, f0, f1, f2, t1Far);
 
-    vec4 outN = evalFroxelMLP(f0, f1, f2, vec4(0.0));
-    if(any(isnan(outN)) || any(isinf(outN)))
+    vec4 outN = vec4(0.0);
+    vec2 outMeta = vec2(0.50, 0.25);
+    evalFroxelMLP6(f0, f1, f2, vec4(0.0), outN, outMeta);
+    if(any(isnan(outN)) || any(isinf(outN)) || any(isnan(outMeta)) || any(isinf(outMeta)))
     {
         outN = vec4(0.05, 0.05, 0.45, 0.40);
+        outMeta = vec2(0.50, 0.25);
     }
 
     if(p.onlineResidual > 0.001)
@@ -113,13 +116,13 @@ void main()
         if(!(any(isnan(res)) || any(isinf(res))))
         {
             outN = vec4(
-                clamp(outN.x + res.x * p.onlineResidual, 0.0, 3.0),
-                clamp(outN.y + res.y * p.onlineResidual, 0.0, 4.0),
+                clamp(outN.x + res.x * p.onlineResidual, 0.0, 4.0),
+                clamp(outN.y + res.y * p.onlineResidual, 0.0, 8.0),
                 clamp(outN.z + res.z * p.onlineResidual, 0.0, 1.0),
                 clamp(outN.w + res.w * p.onlineResidual, 0.0, 1.0));
         }
     }
 
     imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(t1Far, outN.x, outN.y, f0.x));
-    imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(outN.z, outN.w, 0.0, 0.0));
+    imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(outN.z, outN.w, outMeta.x, outMeta.y));
 }

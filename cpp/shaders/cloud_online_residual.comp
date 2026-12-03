@@ -24,7 +24,7 @@ layout(std140, set = 0, binding = 5) uniform CloudFroxelNeuralWeights
     uvec4 b0[4];
     uvec4 W1[128];
     uvec4 b1[4];
-    uvec4 W2[16];
+    uvec4 W2[24];
     uvec4 b2;
 } nn;
 
@@ -62,7 +62,7 @@ float sampleHG(float g, float u)
 
 vec3 samplePhaseDir(vec3 inDir, inout uint rng)
 {
-    float g = (rng01(rng) < 0.75) ? 0.78 : -0.28;
+    float g = (rng01(rng) < 0.62) ? 0.72 : -0.42;
     float ct = sampleHG(g, rng01(rng));
     float st = sqrt(max(1.0 - ct * ct, 0.0));
     float phi = rng01(rng) * (2.0 * GTA6_PI);
@@ -82,7 +82,7 @@ vec3 sampleSphere(inout uint rng)
 
 float evalP1(float mu)
 {
-    return 0.75 * gta6HG(mu, 0.78) + 0.25 * gta6HG(mu, -0.28);
+    return 0.62 * gta6HG(mu, 0.72) + 0.38 * gta6HG(mu, -0.42);
 }
 
 float traceOnlineSunT(vec3 posAlt, vec3 camAlt, vec3 lDir, Gta6CloudParams p, float maxSigmaT, inout uint rng)
@@ -163,7 +163,7 @@ void main()
     uint rng = pc.frameSeed ^ (gid * 747796405u + 2891336453u) ^ (voxelIdx * 1597334677u);
     float maxSigmaT = max(p.sigmaT * 1.45, 0.012);
     float invMaxSigmaT = 1.0 / maxSigmaT;
-    const float ALBEDO = 0.985;
+    const float ALBEDO = 0.9985;
 
     float s2 = 0.0;
     float s3p = 0.0;
@@ -230,8 +230,8 @@ void main()
 
     const float invN = 1.0;
     vec4 yMc = vec4(
-        clamp(4.0 * GTA6_PI * s2 * invN, 0.0, 3.0),
-        clamp(4.0 * GTA6_PI * s3p * invN, 0.0, 4.0),
+        clamp(4.0 * GTA6_PI * s2 * invN, 0.0, 4.0),
+        clamp(4.0 * GTA6_PI * s3p * invN, 0.0, 8.0),
         clamp(sSky * invN, 0.0, 1.0),
         clamp(sGnd * invN, 0.0, 1.0));
 

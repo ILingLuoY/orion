@@ -105,6 +105,46 @@ float farBandVisibility(vec2 uv, float splitLo, float splitHi)
     return min(visBilinear, mix(visNearest, 1.0, 0.20));
 }
 
+// Discrete 2x2 valid-only cloud depth fetch: skips sky sentinel (1e6) texels so
+// overhead cloud rims never inherit 1e6 and snap into the far post-RR band.
+float sampleCloudBandDistance(vec2 uv)
+{
+    ivec2 depthSize = textureSize(cloudDepthImage, 0);
+    if(depthSize.x <= 0 || depthSize.y <= 0)
+    {
+        return 1.0e6;
+    }
+    vec2 basePos = uv * vec2(depthSize) - 0.5;
+    ivec2 p00 = clamp(ivec2(floor(basePos)), ivec2(0), depthSize - ivec2(1));
+    ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), depthSize - ivec2(1));
+    ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), depthSize - ivec2(1));
+    ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), depthSize - ivec2(1));
+    vec2 f = clamp(basePos - floor(basePos), 0.0, 1.0);
+
+    vec2 dp00 = texelFetch(cloudDepthImage, p00, 0).rg;
+    vec2 dp10 = texelFetch(cloudDepthImage, p10, 0).rg;
+    vec2 dp01 = texelFetch(cloudDepthImage, p01, 0).rg;
+    vec2 dp11 = texelFetch(cloudDepthImage, p11, 0).rg;
+
+    float d00 = (dp00.y > 0.0 && dp00.y < 9.0e5) ? dp00.y : dp00.x;
+    float d10 = (dp10.y > 0.0 && dp10.y < 9.0e5) ? dp10.y : dp10.x;
+    float d01 = (dp01.y > 0.0 && dp01.y < 9.0e5) ? dp01.y : dp01.x;
+    float d11 = (dp11.y > 0.0 && dp11.y < 9.0e5) ? dp11.y : dp11.x;
+
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+
+    float dSum = 0.0;
+    float wSum = 0.0;
+    if(d00 > 0.0 && d00 < 9.0e5) { dSum += d00 * w00; wSum += w00; }
+    if(d10 > 0.0 && d10 < 9.0e5) { dSum += d10 * w10; wSum += w10; }
+    if(d01 > 0.0 && d01 < 9.0e5) { dSum += d01 * w01; wSum += w01; }
+    if(d11 > 0.0 && d11 < 9.0e5) { dSum += d11 * w11; wSum += w11; }
+    return (wSum > 1.0e-4) ? (dSum / wSum) : 1.0e6;
+}
+
 // 5-tap clamped Catmull-Rom bicubic reconstruction + bounded micro-sharpness.
 vec4 reconstructCloud(vec2 uv, bool oneToOne, bool downsampling, float sharpKnob)
 {
@@ -187,15 +227,24 @@ void main()
         return;
     }
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    vec4 viewPosition = cam.projInverse * vec4(ndc, 1.0, 1.0);
+    vec3 viewTarget = abs(viewPosition.w) > 1.0e-6
+        ? viewPosition.xyz / viewPosition.w : viewPosition.xyz;
+    vec3 worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
 
     float bandFar = 1.0;
     float vis = 1.0;
     if(pc.splitDistance > 0.0)
     {
-        const float splitLo = pc.splitDistance * 0.80;
-        const float splitHi = pc.splitDistance;
-        const float cloudDistance = min(textureLod(cloudDepthImage, uv, 0.0).r, 1.0e6);
-        bandFar = smoothstep(splitLo, splitHi, cloudDistance);
+        const float splitLo = pc.splitDistance * 0.75;
+        const float splitHi = pc.splitDistance * 1.15;
+        const float cloudDistance = sampleCloudBandDistance(uv);
+        const float cloudHorizDist = (cloudDistance < 9.0e5)
+            ? (cloudDistance * length(worldDirection.xz))
+            : 1.0e6;
+        bandFar = smoothstep(splitLo, splitHi, cloudHorizDist);
 
         if(farPass)
         {
@@ -221,64 +270,87 @@ void main()
     vec4 cloud = reconstructCloud(uv, cloudSize == size, cloudSize.x > size.x, 0.0);
     cloud.rgb = mix(cloud.rgb, vec3(0.0), bvec3(isnan(cloud.rgb.x), isnan(cloud.rgb.y), isnan(cloud.rgb.z)));
     cloud.rgb = min(max(cloud.rgb, vec3(0.0)), vec3(64.0));
+    cloud.a = clamp(cloud.a, 0.0, 1.0);
 
     if(farPass)
     {
-        // High-altitude analytic cirrus composited cleanly in display space AFTER temporal resolve
+        if(bandFar >= 1.0e-4)
+        {
+            float nearW = 1.0 - bandFar;
+            float tNear = 1.0 - nearW * (1.0 - cloud.a);
+            float tFar = cloud.a / max(tNear, 1.0e-4);
+            vec3 cFar = cloud.rgb * (1.0 - nearW * tFar);
+            vec3 composited = scene.rgb * tFar + cFar;
+            scene.rgb = mix(scene.rgb, composited, vis);
+        }
+
+        // High-altitude analytic cirrus composited cleanly behind cumulus after temporal resolve
         const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
-        if((cam.highCloudParams0.x >= 0.5) && overworldDimension)
+        float cirrusW = vis * cloud.a;
+        if((cam.highCloudParams0.x >= 0.5) && overworldDimension && (worldDirection.y > 0.008) && (cirrusW >= 1.0e-3))
         {
-            vec2 ndc = uv * 2.0 - 1.0;
-            ndc.y = -ndc.y;
-            vec4 viewPosition = cam.projInverse * vec4(ndc, 1.0, 1.0);
-            vec3 viewTarget = abs(viewPosition.w) > 1.0e-6
-                ? viewPosition.xyz / viewPosition.w : viewPosition.xyz;
-            vec3 worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
-            if(worldDirection.y > 0.008)
-            {
-                vec3 cameraPosition = cam.viewInverse[3].xyz;
+            vec3 cameraPosition = cam.viewInverse[3].xyz;
 
-                vec3 lightDir0 = sunDirection();
-                float sunElevation = lightDir0.y;
-                vec3 moonLightDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
-                float sunDirectAmount = skyDirectSunAmount(sunElevation);
-                bool sunIsDirectLight = skyDirectIsSun(sunElevation);
-                vec3 lightDirection = sunIsDirectLight ? lightDir0 : moonLightDir0;
+            vec3 lightDir0 = sunDirection();
+            float sunElevation = lightDir0.y;
+            vec3 moonLightDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+            float sunDirectAmount = skyDirectSunAmount(sunElevation);
+            float moonDirectAmount = skyDirectMoonAmount(sunElevation);
+            bool sunIsDirectLight = skyDirectIsSun(sunElevation);
+            vec3 lightDirection = sunIsDirectLight ? lightDir0 : moonLightDir0;
+            float moonElevationMagnitude = clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
 
-                SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-                float cirrusAltKm = clamp((max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) + max(cam.highCloudParams0.y, 800.0)) * 0.001, 1.0, 18.0);
-                vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + cirrusAltKm, lightDir0.y);
-                float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-                float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
-                vec3 weatherScale = mix(1.0, 0.35, rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
-                vec3 cirrusDirect = sunT * weatherScale * (sunIsDirectLight ? (atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmount : 0.05);
+            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+            float cirrusAltKm = clamp((max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) + max(cam.highCloudParams0.y, 800.0)) * 0.001, 1.0, 18.0);
+            float rCirrusKm = SKY_HIL_BOTTOM_KM + cirrusAltKm;
+            vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, lightDir0.y);
+            vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, moonLightDir0.y);
+            float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+            float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
+            vec3 weatherScale = mix(1.0, 0.35, rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
 
-                vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
-                vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0));
-                float highPixelAngle = 2.0 * abs(cam.projInverse[1][1]) / float(size.y);
-                float highDistance = 1.0e6;
-                vec4 highCloud = sampleCirrusV5(cameraPosition, worldDirection, lightDirection,
-                    sunElevation, skyRayColor, skyZenithColor, cirrusDirect,
-                    highPixelAngle, clamp(cam.cloudSkyHueParams.z, 0.0, 2.0), 1.0e30, highDistance);
-                highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));
-                highCloud.rgb = min(max(highCloud.rgb, vec3(0.0)), vec3(64.0));
+            float moonStrength = cam.cloudMoonParams.x >= 0.0 ? cam.cloudMoonParams.x : 1.0;
+            float moonPhase = cam.cloudMoonParams.y >= 0.0 ? cam.cloudMoonParams.y : 1.0;
+            float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
+            float sunlightMul = clamp(cam.cloudParams5.z, 0.0, 3.0);
+            float skyLightIntensity = clamp(cam.cloudParams5.w > 0.01 ? cam.cloudParams5.w : 1.0, 0.25, 2.0);
 
-                // Behind far cumulus (transmittance cloud.a) and full strength where cumulus is near-band
-                float cirrusW = vis * mix(cloud.a, 1.0, 1.0 - bandFar);
-                scene.rgb = scene.rgb * (1.0 - cirrusW + cirrusW * highCloud.a) + cirrusW * highCloud.rgb;
-            }
+            vec3 cirrusDirect = sunIsDirectLight
+                ? (sunT * weatherScale * ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmount * sunlightMul))
+                : (moonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale *
+                   ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonDirectAmount * moonStrength * clamp(moonPhase, 0.0, 1.0) * moonPhaseDim * 4.0 * sunlightMul));
+
+            float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElevation);
+            float moonAmbientGain = clamp(moonStrength * (1.0 / 3.0), 0.0, 1.5) * clamp(moonPhase, 0.0, 1.0);
+            vec3 moonSkyAmbient = skyModelMoonColor(-moonLightDir0.y) *
+                moonElevationMagnitude * moonDirectAmount * moonAmbientGain * moonPhaseDim * 0.35 * 0.45;
+            vec3 nightAmbientFloor = skyModelMoonColor(-0.35) * (0.35 * 0.07 * nightness *
+                skyModelMoonPhaseDim(cam.sssParams.z, 0.55) * max(skyLightIntensity, 0.25));
+
+            vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0))
+                * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
+            vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0))
+                * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
+            float highPixelAngle = 2.0 * abs(cam.projInverse[1][1]) / float(size.y);
+            float cirrusBoltEnv = lightningFlashEnvelope() * clamp(cam.cloudSkyHueParams.y, 0.0, 3.0);
+            float highDistance = 1.0e6;
+            vec4 highCloud = sampleCirrusV5(cameraPosition, worldDirection, lightDirection,
+                sunElevation, skyRayColor, skyZenithColor, cirrusDirect,
+                highPixelAngle, clamp(cam.cloudSkyHueParams.z, 0.0, 2.0), 1.0e30,
+                sunIsDirectLight, cirrusBoltEnv, highDistance);
+            highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));
+            highCloud.rgb = min(max(highCloud.rgb, vec3(0.0)), vec3(64.0));
+
+            scene.rgb = scene.rgb * (1.0 - cirrusW * (1.0 - highCloud.a)) + cirrusW * highCloud.rgb;
         }
 
-        float cumulusW = bandFar * vis;
-        if(cumulusW >= 1.0e-4)
-        {
-            scene.rgb = scene.rgb * (1.0 - cumulusW + cumulusW * cloud.a) + cumulusW * cloud.rgb;
-        }
         imageStore(sceneOutputFar, pixel, scene);
     }
     else
     {
-        scene.rgb = scene.rgb * (1.0 - vis + vis * cloud.a) + vis * cloud.rgb;
+        float tNear = 1.0 - vis * (1.0 - cloud.a);
+        vec3 cNear = cloud.rgb * vis;
+        scene.rgb = scene.rgb * tNear + cNear;
         imageStore(sceneOutputNear, pixel, scene);
     }
 }

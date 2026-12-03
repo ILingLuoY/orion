@@ -44,11 +44,12 @@ void accumFogCompositeNeighbor(
     float maxDistance,
     float centerLum,
     float centerSigma,
+    float baseWeight,
     inout vec4 sum,
     inout float wSum)
 {
     const vec4 ncell = imageLoad(fogLightRead, ivec3(nxy, sliceIdx));
-    if(ncell.a <= 1.0e-6)
+    if(ncell.a <= 1.0e-6 && dot(ncell.rgb, vec3(1.0)) <= 1.0e-6)
     {
         return;
     }
@@ -85,7 +86,7 @@ void accumFogCompositeNeighbor(
     const float lumScale = max(min(centerLum, nLum) * 1.5 + 0.015, 0.015);
 #endif
     const float sigDiff = abs(ncell.a - centerSigma) / max(centerSigma + 0.01, 0.01);
-    const float w = 0.11 * exp(-sigDiff * 3.5 - lumDiff / lumScale);
+    const float w = baseWeight * exp(-sigDiff * 3.0 - lumDiff / lumScale);
     sum += ncell * w;
     wSum += w;
 }
@@ -107,7 +108,9 @@ void main()
     // Slice 0 = distance 0 -> exact neutral (no scatter, full transmittance).
     imageStore(fogIntegratedOut, ivec3(xy, 0), vec4(0.0, 0.0, 0.0, 1.0));
 
-    if(cam.cloudParams7.x < 0.5 || cam.waterSimState.w != 0u)
+    const bool anyVolActive = (cam.cloudParams7.x >= 0.5) ||
+        ((cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001));
+    if(!anyVolActive || cam.waterSimState.w != 0u)
     {
         for(int s = 0; s < segmentCount; ++s)
         {
@@ -124,10 +127,18 @@ void main()
     const ivec2 nxy1 = clamp(xy + ivec2( 1, 0), ivec2(0), size.xy - ivec2(1));
     const ivec2 nxy2 = clamp(xy + ivec2( 0,-1), ivec2(0), size.xy - ivec2(1));
     const ivec2 nxy3 = clamp(xy + ivec2( 0, 1), ivec2(0), size.xy - ivec2(1));
+    const ivec2 nxy4 = clamp(xy + ivec2(-1,-1), ivec2(0), size.xy - ivec2(1));
+    const ivec2 nxy5 = clamp(xy + ivec2( 1,-1), ivec2(0), size.xy - ivec2(1));
+    const ivec2 nxy6 = clamp(xy + ivec2(-1, 1), ivec2(0), size.xy - ivec2(1));
+    const ivec2 nxy7 = clamp(xy + ivec2( 1, 1), ivec2(0), size.xy - ivec2(1));
     const vec4 nMeta0 = imageLoad(fogDensityMeta, ivec3(nxy0, metaZ));
     const vec4 nMeta1 = imageLoad(fogDensityMeta, ivec3(nxy1, metaZ));
     const vec4 nMeta2 = imageLoad(fogDensityMeta, ivec3(nxy2, metaZ));
     const vec4 nMeta3 = imageLoad(fogDensityMeta, ivec3(nxy3, metaZ));
+    const vec4 nMeta4 = imageLoad(fogDensityMeta, ivec3(nxy4, metaZ));
+    const vec4 nMeta5 = imageLoad(fogDensityMeta, ivec3(nxy5, metaZ));
+    const vec4 nMeta6 = imageLoad(fogDensityMeta, ivec3(nxy6, metaZ));
+    const vec4 nMeta7 = imageLoad(fogDensityMeta, ivec3(nxy7, metaZ));
 
     vec3 accumScatter = vec3(0.0);
     float accumTransmittance = 1.0;
@@ -143,16 +154,35 @@ void main()
         if(segLength > 1.0e-5 && accumTransmittance > 1.0e-4)
         {
             vec4 cell = imageLoad(fogLightRead, ivec3(xy, s));
+            // 3-tap Z-kernel [0.18, 0.64, 0.18] eliminates venetian-blind Z-slice striping
+            if(s > 0 && d0 > cMin + 0.25 && d0 < cMax - 0.25)
+            {
+                const vec4 prevZ = imageLoad(fogLightRead, ivec3(xy, s - 1));
+                const vec4 nextZ = (s + 1 < segmentCount && d1 < cMax - 0.25)
+                    ? imageLoad(fogLightRead, ivec3(xy, s + 1))
+                    : cell;
+                cell = prevZ * 0.18 + cell * 0.64 + nextZ * 0.18;
+            }
+            else if(s + 1 < segmentCount && d1 < cMax - 0.25)
+            {
+                const vec4 nextZ = imageLoad(fogLightRead, ivec3(xy, s + 1));
+                cell = cell * 0.80 + nextZ * 0.20;
+            }
+
             if(cell.a > 1.0e-6 || dot(cell.rgb, vec3(1.0)) > 1.0e-6)
             {
                 const float centerLum = dot(cell.rgb, vec3(0.2126, 0.7152, 0.0722));
                 const float centerSigma = cell.a;
-                vec4 sum = cell * 0.56;
-                float wSum = 0.56;
-                accumFogCompositeNeighbor(nxy0, s, d0, d1, cMin, cMax, nMeta0, maxDistance, centerLum, centerSigma, sum, wSum);
-                accumFogCompositeNeighbor(nxy1, s, d0, d1, cMin, cMax, nMeta1, maxDistance, centerLum, centerSigma, sum, wSum);
-                accumFogCompositeNeighbor(nxy2, s, d0, d1, cMin, cMax, nMeta2, maxDistance, centerLum, centerSigma, sum, wSum);
-                accumFogCompositeNeighbor(nxy3, s, d0, d1, cMin, cMax, nMeta3, maxDistance, centerLum, centerSigma, sum, wSum);
+                vec4 sum = cell * 0.40;
+                float wSum = 0.40;
+                accumFogCompositeNeighbor(nxy0, s, d0, d1, cMin, cMax, nMeta0, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
+                accumFogCompositeNeighbor(nxy1, s, d0, d1, cMin, cMax, nMeta1, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
+                accumFogCompositeNeighbor(nxy2, s, d0, d1, cMin, cMax, nMeta2, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
+                accumFogCompositeNeighbor(nxy3, s, d0, d1, cMin, cMax, nMeta3, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
+                accumFogCompositeNeighbor(nxy4, s, d0, d1, cMin, cMax, nMeta4, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
+                accumFogCompositeNeighbor(nxy5, s, d0, d1, cMin, cMax, nMeta5, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
+                accumFogCompositeNeighbor(nxy6, s, d0, d1, cMin, cMax, nMeta6, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
+                accumFogCompositeNeighbor(nxy7, s, d0, d1, cMin, cMax, nMeta7, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
                 cell = sum / max(wSum, 1.0e-4);
             }
             const vec3 inScatter = max(cell.rgb, vec3(0.0));

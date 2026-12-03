@@ -20,16 +20,23 @@ layout(set = 0, binding = 0) uniform CameraProperties
 } cam;
 
 layout(set = 0, binding = 5) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 11) uniform sampler2D cloudAtlas;
 layout(rgba16f, set = 0, binding = 24) uniform image2D applySceneColor;
 layout(rgba16f, set = 0, binding = 18) uniform readonly image3D fogDensityMeta;
 layout(set = 0, binding = 28) uniform sampler3D fogIntegrated;
+layout(set = 0, binding = 29) uniform sampler2D skyScatteringLut;
+layout(set = 0, binding = 31) uniform sampler2D skyTransmittanceLut;
 
 layout(push_constant) uniform FogFroxelPush
 {
-    vec4 params; // x = layers, y = maxDistance, z = unused, w = unused
+    vec4 params; // x = layers, y = maxDistance, z = farVisScale, w = unused
 } pc;
 
 #include "fog_froxel_common.glsl"
+#include "sky_hillaire_lut.glsl"
+#include "sky_sun_common.glsl"
+#include "sky_model_common.glsl"
+#include "wind_common.glsl"
 
 #ifndef FOG_SILHOUETTE_FIX
 #define FOG_SILHOUETTE_FIX 1
@@ -44,7 +51,9 @@ void main()
         return;
     }
 
-    if(cam.cloudParams7.x < 0.5 || cam.waterSimState.w != 0u)
+    const bool fogOn = cam.cloudParams7.x >= 0.5;
+    const bool godRayOn = (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001);
+    if((!fogOn && !godRayOn) || cam.waterSimState.w != 0u)
     {
         return;
     }
@@ -82,8 +91,8 @@ void main()
     const float ditherGate = smoothstep(startDistance, startDistance + 4.0, lookupDistance) *
         (1.0 - smoothstep(maxDistance * 0.90, maxDistance, lookupDistance));
     const float signedIgn = isSolidGeometry
-        ? (-ign01 * 0.45)
-        : ((ign01 - 0.5) * 0.70);
+        ? (-ign01 * 0.20)
+        : ((ign01 - 0.5) * 0.25);
     const float wMin = 0.5 / float(layers);
     const float wMax = (float(layers) - 0.5) / float(layers);
     w = clamp(w + signedIgn * (1.0 / float(layers)) * ditherGate, wMin, wMax);
@@ -168,7 +177,105 @@ void main()
     fog.rgb = max(fog.rgb, vec3(0.0));
     fog.a = clamp(fog.a, 0.0, 1.0);
 
-    if(fog.a >= 0.9999 && dot(fog.rgb, vec3(1.0)) <= 1.0e-5)
+    // Far / LOD Analytical Exponential Height-Distance Fog (seamless across RT <-> LOD):
+    float farT = 1.0;
+    vec3 farColor = vec3(0.0);
+    const float farVisScale = max(pc.params.z > 1.0 ? pc.params.z : cam.cloudParams8.w, 96.0);
+    const float farStart = max(startDistance, maxDistance * 0.55);
+    if(fogOn && isSolidGeometry && sceneDistance > farStart)
+    {
+        const bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
+        if(isOverworld)
+        {
+            const vec3 worldDir = fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse);
+            const vec3 cameraPos = cam.viewInverse[3].xyz;
+            const float dA = farStart;
+            const float dB = min(sceneDistance, 8192.0);
+            const float segLen = max(dB - dA, 0.0);
+            const float entryScale = smoothstep(farStart, farStart + maxDistance * 0.45, dB);
+
+            const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+            const float rainMul = mix(1.0, max(cam.cloudParams9.z, 0.0), rain);
+            const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
+            const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
+            const vec3 sunDir0 = sunDirection();
+            const float sunElev = sunDir0.y;
+            const float goldenW = skySunGoldenHourWeight(sunElev);
+            const float dawnFactor = mix(1.0, clamp(cam.fogMoodParams.y, 1.0, 3.0), goldenW);
+
+            const float bandBottom = min(cam.cloudParams7.z, cam.cloudParams7.w);
+            const float refY = clamp(max(bandBottom, 62.0), 56.0, 128.0);
+            const float scaleH = mix(55.0, 95.0, rain);
+            const float invScaleH = 1.0 / scaleH;
+
+            const float yA = cameraPos.y + worldDir.y * dA;
+            const float yB = cameraPos.y + worldDir.y * dB;
+            const float hA = max(yA - refY, 0.0);
+            const float hB = max(yB - refY, 0.0);
+            const float expA = exp(-hA * invScaleH);
+            const float expB = exp(-hB * invScaleH);
+            const float bDy = worldDir.y * invScaleH;
+            float heightIntegral;
+            if(abs(bDy * segLen) > 1.0e-3 && yA >= refY && yB >= refY)
+            {
+                heightIntegral = max((expA - expB) / bDy, 0.0);
+            }
+            else
+            {
+                heightIntegral = 0.5 * (expA + expB) * segLen;
+            }
+
+            const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
+                ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
+            float farCloudCov = 0.0;
+            if(cloudFogCoupling > 0.001)
+            {
+                const vec2 wDir = windDirXZ();
+                const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
+                const float wTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+                const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+                const vec2 midXZ = cameraPos.xz + worldDir.xz * min(0.5 * dB, 1800.0);
+                const vec2 midUv = (midXZ - cam.cloudParams3.xy - wDir * (12.0 * driftMul * windStrength() * timeSec)) / wTile + 0.5;
+                farCloudCov = clamp(textureLod(cloudAtlas, midUv, 0.0).r, 0.0, 1.0);
+            }
+
+            const float sigmaFar = (0.36 / max(farVisScale, 96.0)) *
+                clamp(effectiveDensity / 3.0, 0.15, 2.5) *
+                rainMul * mix(1.0, dawnFactor, 0.55) *
+                (1.0 + farCloudCov * cloudFogCoupling * 0.28);
+            const float farTau = sigmaFar * heightIntegral * entryScale;
+            farT = exp(-clamp(farTau, 0.0, 12.0));
+
+            const vec3 horizonDir = normalize(vec3(worldDir.x, max(worldDir.y, 0.035), worldDir.z));
+            vec3 farSkyColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(horizonDir), 0.0).rgb, vec3(0.0));
+            const float ambLuma = dot(farSkyColor, vec3(0.2126, 0.7152, 0.0722));
+            farSkyColor = mix(farSkyColor, vec3(ambLuma) * vec3(0.86, 0.90, 0.95), rain * 0.55);
+            const float farOvercast = farCloudCov * clamp(cloudFogCoupling, 0.0, 1.2);
+            farSkyColor = mix(farSkyColor, vec3(ambLuma) * vec3(0.84, 0.89, 0.96), farOvercast * 0.42);
+            farSkyColor *= (1.0 - farOvercast * 0.16);
+
+            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+            float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+            const vec3 moonDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+            const bool isSun = skyDirectIsSun(sunElev);
+            const vec3 lightDir = normalize(isSun ? sunDir0 : moonDir0);
+            const vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, sunDir0.y);
+            const float sunAmt = skyDirectSunAmount(sunElev);
+            const float directEnergy = isSun
+                ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunAmt * mix(1.0, 0.20, rain))
+                : 0.0;
+            const float farMie = fogPhaseHG(dot(worldDir, lightDir), clamp(cam.cloudParams8.x * 0.72, 0.25, 0.65));
+            const vec3 farSunGlow = sunT * directEnergy * (farMie * 0.20 * clamp(cam.cloudParams8.y * 0.5, 0.0, 1.5)) *
+                (1.0 - farOvercast * 0.72);
+
+            vec3 fogTint = cam.fogOpticsParams.yzw;
+            fogTint = (dot(fogTint, fogTint) < 0.01) ? vec3(1.0) : clamp(fogTint, vec3(0.5), vec3(1.5));
+            const float ambientScale = clamp(mix(0.85, 1.05, clamp(cam.cloudParams8.z * 0.65, 0.0, 1.0)), 0.5, 1.25);
+            farColor = (farSkyColor * ambientScale + farSunGlow) * fogTint;
+        }
+    }
+
+    if(farT >= 0.9999 && fog.a >= 0.9999 && dot(fog.rgb, vec3(1.0)) <= 1.0e-5)
     {
         return;
     }
@@ -180,6 +287,11 @@ void main()
     }
 
     vec4 scene = imageLoad(applySceneColor, pixel);
-    scene.rgb = max(scene.rgb, vec3(0.0)) * fog.a + fog.rgb;
+    vec3 baseCol = max(scene.rgb, vec3(0.0));
+    if(farT < 0.9999)
+    {
+        baseCol = baseCol * farT + farColor * (1.0 - farT);
+    }
+    scene.rgb = baseCol * fog.a + fog.rgb;
     imageStore(applySceneColor, pixel, scene);
 }

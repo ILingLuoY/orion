@@ -164,15 +164,21 @@ void main()
     float moonElevationMagnitude = clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
 
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-    float cloudAltKm = clamp((p.bottomHeight + p.thickness * 0.5) * 0.001, 0.2, 10.0);
-    float rCloudKm = SKY_HIL_BOTTOM_KM + cloudAltKm;
+    float cloudBotKm = clamp((p.bottomHeight + p.thickness * 0.12) * 0.001, 0.2, 10.0);
+    float cloudTopKm = clamp((p.bottomHeight + p.thickness * 0.88) * 0.001, 0.2, 10.0);
+    float rCloudBotKm = SKY_HIL_BOTTOM_KM + cloudBotKm;
+    float rCloudTopKm = SKY_HIL_BOTTOM_KM + cloudTopKm;
     vec3 weatherScale = mix(1.0, 0.35, p.rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), p.thunder);
 
-    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudKm, lightDir0.y);
-    vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudKm, moonLightDir0.y);
-    vec3 directLightColor = sunIsDirectLight
-        ? (sunT * weatherScale)
+    vec3 sunTBot = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudBotKm, lightDir0.y);
+    vec3 sunTTop = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudTopKm, lightDir0.y);
+    vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, 0.5 * (rCloudBotKm + rCloudTopKm), moonLightDir0.y);
+    vec3 directLightColorBot = sunIsDirectLight
+        ? (sunTBot * weatherScale)
         : (moonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale);
+    vec3 directLightColorTop = sunIsDirectLight
+        ? (sunTTop * weatherScale)
+        : directLightColorBot;
 
     float moonStrength = cam.cloudMoonParams.x >= 0.0 ? cam.cloudMoonParams.x : 1.0;
     float moonPhase = cam.cloudMoonParams.y >= 0.0 ? cam.cloudMoonParams.y : 1.0;
@@ -187,7 +193,10 @@ void main()
     float goldenWindow = smoothstep(-0.07, 0.02, sunElevation) * (1.0 - smoothstep(0.08, 0.26, sunElevation));
     vec3 warmBoost = mix(vec3(1.0), vec3(1.18, 0.92, 0.72), goldenWindow * clamp(p.sunsetWarmth, 0.0, 1.0))
         * (1.0 + max(p.sunsetWarmth - 1.0, 0.0) * goldenWindow * vec3(0.28, 0.12, 0.04));
-    vec3 sunColor = directLightColor * directLightEnergy * warmBoost;
+    vec3 alpenglowTopTint = mix(vec3(1.0), vec3(1.24, 0.88, 0.64), goldenWindow * p.alpenglowContrast);
+    vec3 alpenglowBotTint = mix(vec3(1.0), vec3(0.84, 0.82, 0.98), goldenWindow * p.alpenglowContrast * 0.55);
+    vec3 sunColorBot = directLightColorBot * directLightEnergy * warmBoost * alpenglowBotTint;
+    vec3 sunColorTop = directLightColorTop * directLightEnergy * warmBoost * alpenglowTopTint;
 
     float skyLightIntensity = clamp(cam.cloudParams5.w > 0.01 ? cam.cloudParams5.w : 1.0, 0.25, 2.0);
     vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
@@ -248,25 +257,38 @@ void main()
         if(totalDist > 0.0)
         {
             float rayJitter = ign12(vec2(gid), cam.frameCount);
+            vec2 windDir = windDirXZ();
+            vec2 windUV = gta6WindOffsetXZ(p.timeSec);
+            float goldenWindow = smoothstep(0.32, 0.02, lightDirection.y) * smoothstep(-0.08, 0.04, lightDirection.y);
             float phaseFloor = moonDirectAmount * (CLOUD_MOON_PHASE_FLOOR * GTA6_INV_4PI);
             float cosTheta = dot(worldDirection, lightDirection);
             vec4 phases = gta6ComputeV5Phases(cosTheta, p.silverSpread, phaseFloor);
             float antiSun = smoothstep(0.25, -0.65, cosTheta);
             float p1Eff = phases.x / (1.0 + 0.35 * max(phases.x - 0.55, 0.0));
 
-            // Thunderstorm lightning bolt cell
-            vec3 lightningPos = vec3(0.0);
+            // Dual-cell volumetric thunderstorm lightning
+            vec3 lightningPosA = vec3(0.0);
+            vec3 lightningPosB = vec3(0.0);
             vec3 lightningColor = vec3(0.0);
             float boltEnv = lightningFlashEnvelope() * p.lightningStrength;
             if(boltEnv > 0.01)
             {
-                float boltCell = floor(float(cam.frameCount) * (1.0 / 60.0) * 1.6);
-                float h1 = fract(sin(boltCell * 127.1 + 31.7) * 43758.5453);
-                float h2 = fract(sin(boltCell * 269.5 + 183.3) * 43758.5453);
-                float h3 = fract(sin(boltCell * 419.2 + 91.1) * 43758.5453);
-                float angle = h1 * 6.2831853;
-                float radius = mix(350.0, 1900.0, h2);
-                lightningPos = vec3(camAlt.x + cos(angle) * radius, mix(p.bottomHeight + 120.0, p.topHeight - 120.0, h3), camAlt.z + sin(angle) * radius);
+                float boltCellA = floor(float(cam.frameCount) * (1.0 / 60.0) * 1.6);
+                float h1 = fract(sin(boltCellA * 127.1 + 31.7) * 43758.5453);
+                float h2 = fract(sin(boltCellA * 269.5 + 183.3) * 43758.5453);
+                float h3 = fract(sin(boltCellA * 419.2 + 91.1) * 43758.5453);
+                float angleA = h1 * 6.2831853;
+                float radiusA = mix(350.0, 1900.0, h2);
+                lightningPosA = vec3(camAlt.x + cos(angleA) * radiusA, mix(p.bottomHeight + 120.0, p.topHeight - 120.0, h3), camAlt.z + sin(angleA) * radiusA);
+
+                float boltCellB = floor(float(cam.frameCount) * (1.0 / 60.0) * 2.3 + 4.7);
+                float g1 = fract(sin(boltCellB * 311.7 + 73.1) * 43758.5453);
+                float g2 = fract(sin(boltCellB * 197.3 + 241.9) * 43758.5453);
+                float g3 = fract(sin(boltCellB * 523.1 + 17.3) * 43758.5453);
+                float angleB = g1 * 6.2831853;
+                float radiusB = mix(500.0, 2600.0, g2);
+                lightningPosB = vec3(camAlt.x + cos(angleB) * radiusB, mix(p.bottomHeight + 120.0, p.topHeight - 120.0, g3), camAlt.z + sin(angleB) * radiusB);
+
                 lightningColor = vec3(0.58, 0.68, 1.00) * boltEnv;
             }
 
@@ -278,14 +300,15 @@ void main()
             float meanDistWeight = 0.0;
 
             int maxIter = (p.viewSteps >= 80) ? 112 : ((p.viewSteps >= 60) ? 88 : 68);
-            float dtFine0 = clamp(26.0 + marchStart * 0.0038, 26.0, 140.0);
+            float dtFine0 = insideShell ? 10.0 : clamp(26.0 + marchStart * 0.0038, 26.0, 140.0);
             float dist = rayJitter * dtFine0;
             float fineUntilDist = -1.0;
 
             for(int iter = 0; iter < maxIter && dist < totalDist; ++iter)
             {
                 float absDist = marchStart + dist;
-                float dtFine = clamp(26.0 + absDist * 0.0038, 26.0, 140.0);
+                float fineFloor = insideShell ? mix(10.0, 26.0, smoothstep(0.0, 220.0, absDist)) : 26.0;
+                float dtFine = clamp(fineFloor + absDist * 0.0038, fineFloor, 140.0);
                 float dtCoarse = dtFine * 2.8;
                 float dt = inCloud ? dtFine : dtCoarse;
 
@@ -294,7 +317,7 @@ void main()
                 vec3 posAlt = camAlt + worldDirection * sampleDist;
                 float mip = log2(max(dt / 34.0, 1.0));
                 float h01 = 0.0;
-                bool useSimple = (!inCloud) || (absDist > 16000.0);
+                bool useSimple = (!inCloud) || (absDist > 14000.0) || (transmittance < 0.10);
                 float density = gta6SampleDensity(posAlt, camAlt, mip, useSimple, p,
                     cloudAtlas, baseTex, cloudWorley, h01);
 
@@ -313,41 +336,59 @@ void main()
 
                     float dh = 0.0;
                     // Disjoint local sun OD [0..1000 m] (far [1000..9600 m] comes from Clipmap f0.r)
-                    float localSunOd =
-                        gta6SampleDensity(posAlt + lightDirection *   55.0, camAlt, max(mip, 0.5), true, p, cloudAtlas, baseTex, cloudWorley, dh) * 140.0 +
-                        gta6SampleDensity(posAlt + lightDirection *  240.0, camAlt, 1.0,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 260.0 +
-                        gta6SampleDensity(posAlt + lightDirection *  680.0, camAlt, 1.2,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 600.0;
+                    float localSunOd = 0.0;
+                    if(absDist < 18000.0 && transmittance > 0.12)
+                    {
+                        localSunOd =
+                            gta6SampleDensity(posAlt + lightDirection *   55.0, camAlt, max(mip, 0.5), true, p, cloudAtlas, baseTex, cloudWorley, dh) * 140.0 +
+                            gta6SampleDensity(posAlt + lightDirection *  240.0, camAlt, 1.0,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 260.0 +
+                            gta6SampleDensity(posAlt + lightDirection *  680.0, camAlt, 1.2,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 600.0;
+                    }
+                    else
+                    {
+                        localSunOd =
+                            gta6SampleDensity(posAlt + lightDirection *  110.0, camAlt, max(mip, 0.8), true, p, cloudAtlas, baseTex, cloudWorley, dh) * 300.0 +
+                            gta6SampleDensity(posAlt + lightDirection *  560.0, camAlt, 1.4,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 700.0;
+                    }
                     float t1Local = exp(-localSunOd);
 
                     vec4 f0 = vec4(1.0, 0.15 * exp(-localSunOd * 0.4), 0.08 * exp(-localSunOd * 0.15), 0.0);
-                    vec4 f1 = vec4(mix(0.30, 0.55, h01), 0.35, 0.0, 0.0);
+                    vec4 f1 = vec4(mix(0.30, 0.55, h01), 0.35, 0.50, 0.25);
                     if(froxelReady)
                     {
                         gta6SampleWorldClipmap(posAlt, h01, camAlt, froxelLight0, froxelLight1, f0, f1);
                     }
                     float t1 = t1Local * clamp(f0.r, 0.0, 1.0);
+                    float sunFlow = clamp(f1.b, 0.0, 1.0);
+                    float scatterDepth = clamp(f1.a, 0.0, 1.0);
+                    float dirFactor = mix(0.78, 1.24, sunFlow);
+                    vec3 depthTint = mix(vec3(1.0), mix(vec3(1.03, 0.99, 0.96), vec3(0.86, 0.92, 1.05), scatterDepth), 1.0 - 0.55 * goldenWindow);
 
                     // Parallel-sunlight physical direct + backscatter + Schneider powder billow contrast
-                    float powder = 1.0 - (0.38 * p.powderEffect * antiSun) * exp(-localSunOd * 2.0);
+                    float farGuard = (absDist > 18000.0) ? mix(1.0, 1.25, f0.a) : 1.0;
+                    float powder = 1.0 - (0.38 * p.powderEffect * farGuard * antiSun) * exp(-localSunOd * 2.0);
                     float sunlitDiffuse = t1 * (0.145 * (0.45 + 0.55 * antiSun)) * powder;
-                    vec3 directL = sunColor * (
+                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01));
+                    vec3 directL = localSunColor * (
                         t1 * p1Eff * powder +
-                        f0.g * phases.y * (p.msStrength * 1.15) +
-                        f0.b * phases.z * p.msStrength +
+                        f0.g * dirFactor * phases.y * (p.msStrength * 1.15) +
+                        f0.b * dirFactor * phases.z * p.msStrength * depthTint +
                         sunlitDiffuse
-                    ) + sunColor * (t1 * t1) * phases.w * (p.silverStrength * 0.14);
+                    ) + localSunColor * (t1 * t1) * phases.w * (p.silverStrength * 0.14);
 
                     float stormBellyMod = mix(1.0, clamp(1.0 - 0.30 * p.stormDarkness, 0.35, 1.0), smoothstep(0.80, 0.12, h01));
-                    vec3 skyL = skyTop * (f1.r * stormBellyMod) + nightAmbientFloor * f1.r;
-                    vec3 groundL = (sunColor * max(lightDirection.y, 0.0) * (0.22 / GTA6_PI) + skyHoriz * 0.30) * f1.g;
+                    vec3 skyL = (skyTop * (f1.r * stormBellyMod) + nightAmbientFloor * f1.r) * depthTint;
+                    vec3 groundL = (localSunColor * max(lightDirection.y, 0.0) * (0.22 / GTA6_PI) + skyHoriz * 0.30) * f1.g;
 
                     vec3 lightningTerm = vec3(0.0);
                     if(dot(lightningColor, vec3(1.0)) > 1.0e-4)
                     {
-                        vec3 toBolt = posAlt - lightningPos;
-                        float d2 = dot(toBolt, toBolt);
-                        float falloff = 1.0 / (1.0 + d2 * (1.0 / (520.0 * 520.0)));
-                        lightningTerm = lightningColor * falloff * mix(0.45, 1.0, h01);
+                        vec3 toBoltA = posAlt - lightningPosA;
+                        vec3 toBoltB = posAlt - lightningPosB;
+                        float falloffA = 1.0 / (1.0 + dot(toBoltA, toBoltA) * (1.0 / (520.0 * 520.0)));
+                        float falloffB = 0.72 / (1.0 + dot(toBoltB, toBoltB) * (1.0 / (620.0 * 620.0)));
+                        float wrapScatter = 0.55 + 0.45 * exp(-density * 28.0);
+                        lightningTerm = lightningColor * (falloffA + falloffB) * mix(0.45, 1.0, h01) * wrapScatter;
                     }
 
                     float albedo = mix(0.990, 0.82, clamp((1.0 - h01) * max(p.stormDarkness - 0.5, 0.0) * 0.40, 0.0, 0.55));
@@ -368,6 +409,20 @@ void main()
                 }
                 else
                 {
+                    if(!inCloud)
+                    {
+                        float normH = clamp((posAlt.y - p.bottomHeight) / p.thickness, 0.0, 1.0);
+                        vec2 mapXZ = posAlt.xz - windUV - windDir * (normH * 260.0);
+                        float skipFrac = textureLod(cloudAtlas, mapXZ / (GTA6_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).a;
+                        if(skipFrac > 0.001)
+                        {
+                            float skipWorld = skipFrac * (GTA6_WEATHER_TILE * p.weatherScale);
+                            float horizSpeed = max(length(worldDirection.xz), 0.15);
+                            float safeSkip = max(skipWorld / horizSpeed - dtCoarse, dt);
+                            dist += min(safeSkip, 2400.0);
+                            continue;
+                        }
+                    }
                     if(inCloud && dist >= fineUntilDist)
                     {
                         emptyFine++;
@@ -386,8 +441,15 @@ void main()
         }
     }
 
-    // 3D Aerial Perspective Volume LUT (Hillaire 2020)
+    // 3D Aerial Perspective Volume LUT (Hillaire 2020) + Fog -> Horizon Cloud Coupling
     float aerialStrength = clamp(cam.cloudAerialParams.x, 0.0, 2.0);
+    if(cam.cloudParams7.x >= 0.5 && cam.cloudProfileParams.w > 0.001)
+    {
+        float horizonW = 1.0 - smoothstep(0.02, 0.24, max(worldDirection.y, 0.0));
+        aerialStrength = min(
+            aerialStrength * (1.0 + clamp(cam.cloudProfileParams.w, 0.0, 2.0) * clamp(cam.cloudParams7.y / 14.0, 0.0, 0.60) * horizonW),
+            2.5);
+    }
     if(aerialStrength > 0.001 && cloudDistance > 0.0 && cloudDistance < V4_EMPTY)
     {
         vec2 cloudUv = (vec2(pixel) + 0.5) / vec2(size);

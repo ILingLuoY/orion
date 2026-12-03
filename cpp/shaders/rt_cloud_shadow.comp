@@ -25,7 +25,7 @@ layout(rgba8, set = 0, binding = 4) uniform writeonly image2D cloudShadowOut;
 const float CLOUD_SHADOW_EXTENT = 512.0;
 const int CLOUD_SHADOW_STEPS = 6;
 
-shared float s_trans[8][8];
+shared vec2 s_shadow[8][8];
 
 void main()
 {
@@ -34,46 +34,60 @@ void main()
     const ivec2 size = imageSize(cloudShadowOut);
 
     float rawTrans = 1.0;
+    float overheadCov = 0.0;
+    float stormWeight = 0.0;
     const vec3 cameraPos = cam.viewInverse[3].xyz;
     const vec3 sunDir = sunDirection();
     const bool validPixel = !any(greaterThanEqual(pixel, size));
 
-    if(validPixel && sunDir.y > 0.02 && cam.cloudParams1.w >= 0.5)
+    if(validPixel && cam.cloudParams1.w >= 0.5)
     {
         Gta6CloudParams p = gta6LoadCloudParams();
         const vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
         const vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
         const vec2 ndc = uv * 2.0 - 1.0;
 
-        // Project camera onto cloud bottom along +sunDir so +-512 covers the visible froxel field.
-        const float camToCloud = max(p.bottomHeight - cameraPos.y, 0.0);
-        const float camSlant = min(camToCloud / max(sunDir.y, 0.12), 4096.0);
-        const vec2 shadowOriginXZ = cameraPos.xz + sunDir.xz * camSlant;
-        const float relX = (shadowOriginXZ.x - p.anchorXZ.x) + ndc.x * CLOUD_SHADOW_EXTENT;
-        const float relZ = (shadowOriginXZ.y - p.anchorXZ.y) + ndc.y * CLOUD_SHADOW_EXTENT;
+        // Overhead cloud coverage & storm weight directly above ground/zenith projection
+        const vec2 windDir = windDirXZ();
+        const vec2 windUV = gta6WindOffsetXZ(p.timeSec);
+        const float wTile = GTA6_WEATHER_TILE * p.weatherScale;
+        const vec2 zenithWorldXZ = (cameraPos.xz - p.anchorXZ) + ndc * CLOUD_SHADOW_EXTENT - windUV - windDir * 130.0;
+        const vec4 zenithCmap = textureLod(cloudWeather, zenithWorldXZ / wTile + 0.5, 0.0);
+        overheadCov = clamp(zenithCmap.r, 0.0, 1.0);
+        stormWeight = clamp(overheadCov * (0.55 + 0.45 * clamp(zenithCmap.g, 0.0, 1.0)), 0.0, 1.0);
 
-        const float verticalStep = p.thickness / float(CLOUD_SHADOW_STEPS);
-        const float pathStep = verticalStep / max(sunDir.y, 0.15);
-
-        float opticalDepth = 0.0;
-        for(int i = 0; i < CLOUD_SHADOW_STEPS; ++i)
+        if(sunDir.y > 0.02)
         {
-            const float stepDist = pathStep * (float(i) + 0.5);
-            const float h = p.bottomHeight + verticalStep * (float(i) + 0.5);
-            const vec3 samplePos = vec3(
-                relX + sunDir.x * stepDist,
-                h,
-                relZ + sunDir.z * stepDist);
+            // Project camera onto cloud bottom along +sunDir so +-512 covers the visible froxel field.
+            const float camToCloud = max(p.bottomHeight - cameraPos.y, 0.0);
+            const float camSlant = min(camToCloud / max(sunDir.y, 0.12), 4096.0);
+            const vec2 shadowOriginXZ = cameraPos.xz + sunDir.xz * camSlant;
+            const float relX = (shadowOriginXZ.x - p.anchorXZ.x) + ndc.x * CLOUD_SHADOW_EXTENT;
+            const float relZ = (shadowOriginXZ.y - p.anchorXZ.y) + ndc.y * CLOUD_SHADOW_EXTENT;
 
-            float dummyH = 0.0;
-            float density = gta6SampleDensity(samplePos, camAlt, 1.0, true, p,
-                cloudWeather, cloudBase, cloudErosion, dummyH);
-            opticalDepth += density * pathStep;
+            const float verticalStep = p.thickness / float(CLOUD_SHADOW_STEPS);
+            const float pathStep = verticalStep / max(sunDir.y, 0.15);
+
+            float opticalDepth = 0.0;
+            for(int i = 0; i < CLOUD_SHADOW_STEPS; ++i)
+            {
+                const float stepDist = pathStep * (float(i) + 0.5);
+                const float h = p.bottomHeight + verticalStep * (float(i) + 0.5);
+                const vec3 samplePos = vec3(
+                    relX + sunDir.x * stepDist,
+                    h,
+                    relZ + sunDir.z * stepDist);
+
+                float dummyH = 0.0;
+                float density = gta6SampleDensity(samplePos, camAlt, 1.0, true, p,
+                    cloudWeather, cloudBase, cloudErosion, dummyH);
+                opticalDepth += density * pathStep;
+            }
+            rawTrans = exp(-opticalDepth);
         }
-        rawTrans = exp(-opticalDepth);
     }
 
-    s_trans[lid.y][lid.x] = rawTrans;
+    s_shadow[lid.y][lid.x] = vec2(rawTrans, overheadCov);
     barrier();
     memoryBarrierShared();
 
@@ -83,17 +97,17 @@ void main()
     }
 
     // 3x3 weighted in-tile blur (matches GTA6 DensityShadowBlur) for smooth god-ray shafts
-    float accum = 0.0;
+    vec2 accum = vec2(0.0);
     float wSum = 0.0;
     for(int dy = -1; dy <= 1; ++dy)
     for(int dx = -1; dx <= 1; ++dx)
     {
         ivec2 np = clamp(lid + ivec2(dx, dy), ivec2(0), ivec2(7));
         float w = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-        accum += s_trans[np.y][np.x] * w;
+        accum += s_shadow[np.y][np.x] * w;
         wSum += w;
     }
-    float blurred = accum / wSum;
+    vec2 blurred = accum / wSum;
 
-    imageStore(cloudShadowOut, pixel, vec4(blurred, 0.0, 0.0, 1.0));
+    imageStore(cloudShadowOut, pixel, vec4(blurred.x, blurred.y, stormWeight, 1.0));
 }
