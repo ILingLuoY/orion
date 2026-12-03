@@ -1,34 +1,34 @@
-#ifndef CLOUD_GTA6_CORE_GLSL
-#define CLOUD_GTA6_CORE_GLSL
+#ifndef CLOUD_NC_CORE_GLSL
+#define CLOUD_NC_CORE_GLSL
 
 // Orion v5 Froxel Neural Light Field Cloud Core (2026-12-02).
 // Advisor P0-2 photorealistic density field + Frustum-Aligned Froxel mapping.
 // Requires camera_ubo.glsl (`cam`) and wind_common.glsl to be included prior.
 // ZERO local arrays (`funcArr=0`).
 
-const float GTA6_PI = 3.14159265359;
-const float GTA6_INV_4PI = 0.07957747155;
-const float GTA6_PLANET_RADIUS = 6360000.0;
-const float GTA6_WEATHER_TILE = 40000.0;
-const float GTA6_BASE_TILE = 4600.0;
-const float GTA6_DETAIL_TILE = 520.0;
-const int GTA6_CLIP_XZ = 96;
-const int GTA6_CLIP_Y  = 24;
-const float GTA6_CLIP_V0 = 160.0; // Cascade 0: 96*160 = 15360 m (+/- 7.68 km)
-const float GTA6_CLIP_V1 = 640.0; // Cascade 1: 96*640 = 61440 m (+/- 30.72 km)
-const int GTA6_RES_XZ = 48;
-const int GTA6_RES_Y  = 12;
-const float GTA6_RES_V0 = 320.0;  // 48*320 = 15360 m
-const float GTA6_RES_V1 = 1280.0; // 48*1280 = 61440 m
-const float GTA6_WIND_BASE_SPEED = 12.0;
+const float NC_PI = 3.14159265359;
+const float NC_INV_4PI = 0.07957747155;
+const float NC_PLANET_RADIUS = 6360000.0;
+const float NC_WEATHER_TILE = 40000.0;
+const float NC_BASE_TILE = 4600.0;
+const float NC_DETAIL_TILE = 520.0;
+const int NC_CLIP_XZ = 96;
+const int NC_CLIP_Y  = 24;
+const float NC_CLIP_V0 = 160.0; // Cascade 0: 96*160 = 15360 m (+/- 7.68 km)
+const float NC_CLIP_V1 = 640.0; // Cascade 1: 96*640 = 61440 m (+/- 30.72 km)
+const int NC_RES_XZ = 48;
+const int NC_RES_Y  = 12;
+const float NC_RES_V0 = 320.0;  // 48*320 = 15360 m
+const float NC_RES_V1 = 1280.0; // 48*1280 = 61440 m
+const float NC_WIND_BASE_SPEED = 12.0;
 
-vec2 gta6WindOffsetXZ(float timeSec)
+vec2 ncWindOffsetXZ(float timeSec)
 {
     float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
-    return windDirXZ() * (GTA6_WIND_BASE_SPEED * driftMul * windStrength() * timeSec);
+    return windDirXZ() * (NC_WIND_BASE_SPEED * driftMul * windStrength() * timeSec);
 }
 
-struct Gta6CloudParams
+struct NcCloudParams
 {
     float bottomHeight;
     float thickness;
@@ -65,9 +65,9 @@ struct Gta6CloudParams
     int viewSteps;
 };
 
-Gta6CloudParams gta6LoadCloudParams()
+NcCloudParams ncLoadCloudParams()
 {
-    Gta6CloudParams p;
+    NcCloudParams p;
     p.bottomHeight = max(cam.cloudParams0.x, 96.0);
     p.thickness = max(cam.cloudParams0.y, 256.0);
     p.topHeight = p.bottomHeight + p.thickness;
@@ -104,20 +104,20 @@ Gta6CloudParams gta6LoadCloudParams()
     return p;
 }
 
-float gta6Remap01(float v, float lo, float hi)
+float ncRemap01(float v, float lo, float hi)
 {
     return clamp((v - lo) / max(hi - lo, 1.0e-4), 0.0, 1.0);
 }
 
 // Exact mathematical positive modulo in [0, m-1] using unsigned OpUMod (zero GLSL signed '%' UB).
-int gta6PosMod(int a, int m)
+int ncPosMod(int a, int m)
 {
     uint u = uint(a + m * 1048576);
     return int(u % uint(m));
 }
 
 // Numerically stable spherical shell intersection.
-float gta6IntersectShell(float originR, float rayDirY, float sphereR)
+float ncIntersectShell(float originR, float rayDirY, float sphereR)
 {
     float b = originR * rayDirY;
     float c0 = originR * originR - sphereR * sphereR;
@@ -135,13 +135,13 @@ float gta6IntersectShell(float originR, float rayDirY, float sphereR)
     return c0 / q;
 }
 
-float gta6Height01(vec3 posAlt, Gta6CloudParams p)
+float ncHeight01(vec3 posAlt, NcCloudParams p)
 {
-    float r = length(posAlt + vec3(0.0, GTA6_PLANET_RADIUS, 0.0));
-    return (r - (GTA6_PLANET_RADIUS + p.bottomHeight)) / max(p.thickness, 1.0);
+    float r = length(posAlt + vec3(0.0, NC_PLANET_RADIUS, 0.0));
+    return (r - (NC_PLANET_RADIUS + p.bottomHeight)) / max(p.thickness, 1.0);
 }
 
-float gta6HeightProfile(float h, float ct, float profileCurve)
+float ncHeightProfile(float h, float ct, float profileCurve)
 {
     float bot = smoothstep(0.0, 0.12, h);
     float curveT = clamp((profileCurve - 0.4) / 1.8, 0.0, 1.0);
@@ -152,28 +152,28 @@ float gta6HeightProfile(float h, float ct, float profileCurve)
 }
 
 // Advisor P0-2 photorealistic cloud density (zero-domain-gap parity with train_v5.cpp)
-float gta6SampleDensity(
+float ncSampleDensity(
     vec3 posAlt,
     vec3 camAlt,
     float detailMip,
     bool simpleMode,
-    Gta6CloudParams p,
+    NcCloudParams p,
     sampler2D cloudMapTex,
     sampler3D baseTex,
     sampler3D detailTex,
     out float outH01)
 {
-    outH01 = gta6Height01(posAlt, p);
+    outH01 = ncHeight01(posAlt, p);
     if(outH01 <= 0.0 || outH01 >= 1.0)
     {
         return 0.0;
     }
 
     vec2 windDir = windDirXZ();
-    vec2 windUV = gta6WindOffsetXZ(p.timeSec);
+    vec2 windUV = ncWindOffsetXZ(p.timeSec);
     vec2 pXZ = posAlt.xz - windUV - windDir * (outH01 * 260.0);
 
-    vec4 cmap = textureLod(cloudMapTex, pXZ / (GTA6_WEATHER_TILE * p.weatherScale) + 0.5, 0.0);
+    vec4 cmap = textureLod(cloudMapTex, pXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0);
     float cov = clamp(cmap.r, 0.0, 1.0);
     if(cov <= 0.05)
     {
@@ -182,13 +182,13 @@ float gta6SampleDensity(
 
     float topMod = max(cmap.b, 0.35);
     float hMeters = outH01 * p.thickness;
-    vec3 bUvw = vec3(pXZ.x, hMeters, pXZ.y) / (GTA6_BASE_TILE / p.noiseScale);
+    vec3 bUvw = vec3(pXZ.x, hMeters, pXZ.y) / (NC_BASE_TILE / p.noiseScale);
     vec4 b = textureLod(baseTex, bUvw, simpleMode ? 1.5 : 0.0);
 
     // Base undulation (p.baseErosion) + per-tower topMod height modulation
     float baseUndulate = (1.0 - b.g) * (0.14 * p.baseErosion) * (1.0 - smoothstep(0.0, 0.32, outH01));
     float effH01 = clamp((outH01 - baseUndulate) / topMod, 0.0, 1.0);
-    float hg = gta6HeightProfile(effH01, cmap.g, p.profileCurve);
+    float hg = ncHeightProfile(effH01, cmap.g, p.profileCurve);
     if(hg <= 0.002)
     {
         return 0.0;
@@ -200,8 +200,8 @@ float gta6SampleDensity(
     float billowPuff = mix(b.g, max(b.g, b.b * 1.08), 0.58 * billowHeight);
     float bodyNoise = mix(b.r, b.a, 0.34 * anvilHeight);
 
-    float baseShape = gta6Remap01(bodyNoise, (1.0 - billowPuff) * 0.46, 0.92) * hg;
-    float shaped = gta6Remap01(baseShape, 1.0 - cov * 0.92, 1.0);
+    float baseShape = ncRemap01(bodyNoise, (1.0 - billowPuff) * 0.46, 0.92) * hg;
+    float shaped = ncRemap01(baseShape, 1.0 - cov * 0.92, 1.0);
     if(shaped <= 0.005)
     {
         return 0.0;
@@ -212,14 +212,14 @@ float gta6SampleDensity(
     {
         float convectY = p.timeSec * (2.5 * p.convectionSpeed);
         vec3 dPos = vec3(pXZ.x, hMeters - convectY, pXZ.y);
-        float dTile = GTA6_DETAIL_TILE / p.noiseScale;
+        float dTile = NC_DETAIL_TILE / p.noiseScale;
         vec4 dn = textureLod(detailTex, dPos / dTile, max(detailMip, 0.0));
         float curlAmp = (38.0 + 72.0 * p.wispyStrength) * mix(0.75, 1.35, smoothstep(0.55, 0.95, outH01));
         vec3 curl = (dn.gba - 0.5) * curlAmp;
         float hf = textureLod(detailTex, (dPos + curl) / dTile, max(detailMip, 0.0)).r;
         float hfRounded = mix(hf, pow(max(hf, 1.0e-4), 0.78), billowHeight * 0.65);
         float erodeMask = smoothstep(0.05, 0.24, outH01) * (1.0 - shaped * mix(0.62, 0.44, clamp(p.wispyStrength * 0.5, 0.0, 1.0)));
-        density = gta6Remap01(shaped, (1.0 - hfRounded) * ((0.26 + 0.12 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
+        density = ncRemap01(shaped, (1.0 - hfRounded) * ((0.26 + 0.12 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
     }
 
     // Gentle halo trim + linear volumetric body (no S-curve paper-cut cliff)
@@ -241,7 +241,7 @@ float gta6SampleDensity(
 }
 
 // ---- World-Space 2-Cascade Toroidal Clipmap (96 x 48 x 96: Cascade 0 [0..23] @ 160m, Cascade 1 [24..47] @ 640m) ----
-void gta6SampleWorldClipmap(
+void ncSampleWorldClipmap(
     vec3 posAlt,
     float h01,
     vec3 camAlt,
@@ -250,18 +250,18 @@ void gta6SampleWorldClipmap(
     out vec4 outL0,
     out vec4 outL1)
 {
-    vec2 snap0 = (floor(camAlt.xz / GTA6_CLIP_V0) + 0.5) * GTA6_CLIP_V0;
-    vec2 snap1 = (floor(camAlt.xz / GTA6_CLIP_V1) + 0.5) * GTA6_CLIP_V1;
-    float halfSpan0 = float(GTA6_CLIP_XZ) * 0.5 * GTA6_CLIP_V0;
-    float halfSpan1 = float(GTA6_CLIP_XZ) * 0.5 * GTA6_CLIP_V1;
+    vec2 snap0 = (floor(camAlt.xz / NC_CLIP_V0) + 0.5) * NC_CLIP_V0;
+    vec2 snap1 = (floor(camAlt.xz / NC_CLIP_V1) + 0.5) * NC_CLIP_V1;
+    float halfSpan0 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V0;
+    float halfSpan1 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V1;
     float edge0 = max(abs(posAlt.x - snap0.x), abs(posAlt.z - snap0.y)) / halfSpan0;
     float edge1 = max(abs(posAlt.x - snap1.x), abs(posAlt.z - snap1.y)) / halfSpan1;
 
     float hClamped = clamp(h01, 0.0, 1.0);
-    vec2 uw0 = fract(posAlt.xz / (float(GTA6_CLIP_XZ) * GTA6_CLIP_V0));
-    vec2 uw1 = fract(posAlt.xz / (float(GTA6_CLIP_XZ) * GTA6_CLIP_V1));
-    float v0 = (0.5 + hClamped * float(GTA6_CLIP_Y - 1)) / float(GTA6_CLIP_Y * 2);
-    float v1 = (float(GTA6_CLIP_Y) + 0.5 + hClamped * float(GTA6_CLIP_Y - 1)) / float(GTA6_CLIP_Y * 2);
+    vec2 uw0 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V0));
+    vec2 uw1 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V1));
+    float v0 = (0.5 + hClamped * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y * 2);
+    float v1 = (float(NC_CLIP_Y) + 0.5 + hClamped * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y * 2);
 
     vec3 uvw0 = vec3(uw0.x, v0, uw0.y);
     vec3 uvw1 = vec3(uw1.x, v1, uw1.y);
@@ -295,29 +295,29 @@ void gta6SampleWorldClipmap(
     }
 }
 
-float gta6HG(float cosTheta, float g)
+float ncHG(float cosTheta, float g)
 {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1.0e-4);
-    return GTA6_INV_4PI * (1.0 - g2) / (denom * sqrt(denom));
+    return NC_INV_4PI * (1.0 - g2) / (denom * sqrt(denom));
 }
 
-float gta6EvalDualHG(float mu, float gf, float gb, float wf)
+float ncEvalDualHG(float mu, float gf, float gb, float wf)
 {
-    return wf * gta6HG(mu, gf) + (1.0 - wf) * gta6HG(mu, gb);
+    return wf * ncHG(mu, gf) + (1.0 - wf) * ncHG(mu, gb);
 }
 
 // Returns (p1 [k=1], p2 [k=2], p3p [k>=3], pSilver) in a single vec4 (zero arrays).
 // Calibrated for parallel sunlight across 360 deg: balanced Mie forward + genuine backscatter lobe,
 // plus omega=0.999 energy-restored high-order diffuse reflection on sunlit anti-solar faces.
-vec4 gta6ComputeV5Phases(float cosTheta, float silverSpread, float phaseFloor)
+vec4 ncComputeV5Phases(float cosTheta, float silverSpread, float phaseFloor)
 {
-    float p1 = gta6EvalDualHG(cosTheta, 0.72, -0.42, 0.62);
-    float p2 = gta6EvalDualHG(cosTheta, 0.48, -0.28, 0.50);
+    float p1 = ncEvalDualHG(cosTheta, 0.72, -0.42, 0.62);
+    float p2 = ncEvalDualHG(cosTheta, 0.48, -0.28, 0.50);
     float backBias = 1.0 + 0.30 * smoothstep(0.15, -0.85, cosTheta);
-    float p3p = GTA6_INV_4PI * 1.32 * backBias;
+    float p3p = NC_INV_4PI * 1.32 * backBias;
     float silverG = clamp(mix(0.82, 0.91, clamp(silverSpread * 0.5, 0.0, 1.0)), 0.78, 0.92);
-    float pSilver = gta6HG(cosTheta, silverG);
+    float pSilver = ncHG(cosTheta, silverG);
     return vec4(max(p1, phaseFloor), max(p2, phaseFloor), max(p3p, phaseFloor), pSilver);
 }
 

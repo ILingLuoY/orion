@@ -44,44 +44,44 @@ layout(push_constant) uniform CloudClipmapPush
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
-#include "cloud_gta6_core.glsl"
+#include "cloud_neural_core.glsl"
 #include "cloud_neural_mlp_common.glsl"
 
 void main()
 {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
     int zIdx = int(pc.sliceStartZ) + gid.z;
-    if(gid.x >= GTA6_CLIP_XZ || gid.y >= GTA6_CLIP_Y * 2 || gid.z >= int(pc.sliceCountZ) || zIdx >= GTA6_CLIP_XZ)
+    if(gid.x >= NC_CLIP_XZ || gid.y >= NC_CLIP_Y * 2 || gid.z >= int(pc.sliceCountZ) || zIdx >= NC_CLIP_XZ)
     {
         return;
     }
 
-    int cascade = gid.y / GTA6_CLIP_Y;
+    int cascade = gid.y / NC_CLIP_Y;
     if((pc.cascadeMask & (1u << uint(cascade))) == 0u)
     {
         return;
     }
-    int yLocal = gid.y - cascade * GTA6_CLIP_Y;
-    float h01 = float(yLocal) / float(GTA6_CLIP_Y - 1);
-    float V = (cascade == 0) ? GTA6_CLIP_V0 : GTA6_CLIP_V1;
+    int yLocal = gid.y - cascade * NC_CLIP_Y;
+    float h01 = float(yLocal) / float(NC_CLIP_Y - 1);
+    float V = (cascade == 0) ? NC_CLIP_V0 : NC_CLIP_V1;
 
-    Gta6CloudParams p = gta6LoadCloudParams();
+    NcCloudParams p = ncLoadCloudParams();
     vec3 cameraPos = cam.viewInverse[3].xyz;
     vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
 
     ivec2 snapXZ = ivec2(floor(camAlt.xz / V));
-    ivec2 worldCellXZ = snapXZ + ivec2(gid.x - (GTA6_CLIP_XZ / 2), zIdx - (GTA6_CLIP_XZ / 2));
+    ivec2 worldCellXZ = snapXZ + ivec2(gid.x - (NC_CLIP_XZ / 2), zIdx - (NC_CLIP_XZ / 2));
     ivec2 texXZ = ivec2(
-        gta6PosMod(worldCellXZ.x, GTA6_CLIP_XZ),
-        gta6PosMod(worldCellXZ.y, GTA6_CLIP_XZ));
+        ncPosMod(worldCellXZ.x, NC_CLIP_XZ),
+        ncPosMod(worldCellXZ.y, NC_CLIP_XZ));
 
     vec2 posXZ = (vec2(worldCellXZ) + 0.5) * V;
     float rHoriz2 = dot(posXZ, posXZ);
-    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * GTA6_PLANET_RADIUS);
+    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * NC_PLANET_RADIUS);
     vec3 posAlt = vec3(posXZ.x, posY, posXZ.y);
 
-    vec2 mapXZ = posAlt.xz - gta6WindOffsetXZ(p.timeSec) - windDirXZ() * (h01 * 260.0);
-    float mapCov = textureLod(cloudMapTex, mapXZ / (GTA6_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).r;
+    vec2 mapXZ = posAlt.xz - ncWindOffsetXZ(p.timeSec) - windDirXZ() * (h01 * 260.0);
+    float mapCov = textureLod(cloudMapTex, mapXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).r;
     if(mapCov <= 0.005)
     {
         imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(1.0, 0.02, 0.05, 0.0));
@@ -96,7 +96,7 @@ void main()
 
     vec4 f0, f1, f2;
     float t1Far;
-    gta6ExtractNeuralFeatures(posAlt, h01, camAlt, lDir, p, cloudMapTex, baseTex, detailTex, f0, f1, f2, t1Far);
+    ncExtractNeuralFeatures(posAlt, h01, camAlt, lDir, p, cloudMapTex, baseTex, detailTex, f0, f1, f2, t1Far);
 
     vec4 outN = vec4(0.0);
     vec2 outMeta = vec2(0.50, 0.25);
@@ -109,9 +109,9 @@ void main()
 
     if(p.onlineResidual > 0.001)
     {
-        float resV = (cascade == 0) ? GTA6_RES_V0 : GTA6_RES_V1;
-        vec2 resUw = fract(posXZ / (float(GTA6_RES_XZ) * resV));
-        float resVCoord = (float(cascade * GTA6_RES_Y) + 0.5 + h01 * float(GTA6_RES_Y - 1)) / float(GTA6_RES_Y * 2);
+        float resV = (cascade == 0) ? NC_RES_V0 : NC_RES_V1;
+        vec2 resUw = fract(posXZ / (float(NC_RES_XZ) * resV));
+        float resVCoord = (float(cascade * NC_RES_Y) + 0.5 + h01 * float(NC_RES_Y - 1)) / float(NC_RES_Y * 2);
         vec4 res = textureLod(residualGridTex, vec3(resUw.x, resVCoord, resUw.y), 0.0);
         if(!(any(isnan(res)) || any(isinf(res))))
         {

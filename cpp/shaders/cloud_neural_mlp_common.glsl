@@ -2,7 +2,7 @@
 #define CLOUD_NEURAL_MLP_COMMON_GLSL
 
 // Shared FP16-packed 12 -> 32 (SiLU) -> 32 (+res, SiLU) -> 4 (softplus) MLP & 12-feature extractor.
-// Requires `nn` UBO (CloudFroxelNeuralWeights) and `cloud_gta6_core.glsl` included prior.
+// Requires `nn` UBO (CloudFroxelNeuralWeights) and `cloud_neural_core.glsl` included prior.
 // ZERO local arrays (`funcArr=0`).
 
 vec4 silu4(vec4 z)
@@ -89,12 +89,12 @@ vec4 evalFroxelMLP(vec4 in0, vec4 in1, vec4 in2, vec4 in3)
     return p;
 }
 
-void gta6ExtractNeuralFeatures(
+void ncExtractNeuralFeatures(
     vec3 posAlt,
     float h01Raw,
     vec3 camAlt,
     vec3 lDir,
-    Gta6CloudParams p,
+    NcCloudParams p,
     sampler2D cloudMapTex,
     sampler3D baseTex,
     sampler3D detailTex,
@@ -104,26 +104,26 @@ void gta6ExtractNeuralFeatures(
     out float outT1Far)
 {
     float dh = 0.0;
-    float d0 = gta6SampleDensity(posAlt, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh);
+    float d0 = ncSampleDensity(posAlt, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh);
 
-    float sunNear = gta6SampleDensity(posAlt + lDir *   60.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 140.0
-                  + gta6SampleDensity(posAlt + lDir *  240.0, camAlt, 1.2, true, p, cloudMapTex, baseTex, detailTex, dh) * 260.0;
-    float sunMid680  = gta6SampleDensity(posAlt + lDir *  680.0, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dh) * 600.0;
-    float sunMid1500 = gta6SampleDensity(posAlt + lDir * 1500.0, camAlt, 1.6, true, p, cloudMapTex, baseTex, detailTex, dh) * 1200.0;
+    float sunNear = ncSampleDensity(posAlt + lDir *   60.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 140.0
+                  + ncSampleDensity(posAlt + lDir *  240.0, camAlt, 1.2, true, p, cloudMapTex, baseTex, detailTex, dh) * 260.0;
+    float sunMid680  = ncSampleDensity(posAlt + lDir *  680.0, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dh) * 600.0;
+    float sunMid1500 = ncSampleDensity(posAlt + lDir * 1500.0, camAlt, 1.6, true, p, cloudMapTex, baseTex, detailTex, dh) * 1200.0;
     float sunMid = sunMid680 + sunMid1500;
-    float sunFar  = gta6SampleDensity(posAlt + lDir * 4000.0, camAlt, 1.8, true, p, cloudMapTex, baseTex, detailTex, dh) * 3200.0
-                  + gta6SampleDensity(posAlt + lDir * 9500.0, camAlt, 2.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 6400.0;
+    float sunFar  = ncSampleDensity(posAlt + lDir * 4000.0, camAlt, 1.8, true, p, cloudMapTex, baseTex, detailTex, dh) * 3200.0
+                  + ncSampleDensity(posAlt + lDir * 9500.0, camAlt, 2.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 6400.0;
     outT1Far = exp(-(sunMid1500 + sunFar));
 
     vec2 hXZ = lDir.xz;
     float hl = length(hXZ);
     vec2 hs2 = (hl > 1.0e-4) ? (hXZ / hl) : vec2(1.0, 0.0);
     vec3 skySideDir = normalize(vec3(hs2.x * 0.62, 0.785, hs2.y * 0.62));
-    float skyUp   = gta6SampleDensity(posAlt + vec3(0.0,  220.0, 0.0), camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 420.0;
-    float skySide = gta6SampleDensity(posAlt + skySideDir * 280.0,     camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 320.0;
-    float downOD  = gta6SampleDensity(posAlt + vec3(0.0, -220.0, 0.0), camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 420.0;
-    float antiOD  = gta6SampleDensity(posAlt + vec3(-hs2.x, 0.0, -hs2.y) * 340.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 480.0;
-    float orthOD  = gta6SampleDensity(posAlt + vec3(-hs2.y, 0.0,  hs2.x) * 320.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 420.0;
+    float skyUp   = ncSampleDensity(posAlt + vec3(0.0,  220.0, 0.0), camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 420.0;
+    float skySide = ncSampleDensity(posAlt + skySideDir * 280.0,     camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 320.0;
+    float downOD  = ncSampleDensity(posAlt + vec3(0.0, -220.0, 0.0), camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 420.0;
+    float antiOD  = ncSampleDensity(posAlt + vec3(-hs2.x, 0.0, -hs2.y) * 340.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 480.0;
+    float orthOD  = ncSampleDensity(posAlt + vec3(-hs2.y, 0.0,  hs2.x) * 320.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 420.0;
 
     f0 = vec4(1.0 - exp(-d0 * 80.0), clamp(h01Raw, 0.0, 1.0), clamp(lDir.y, -0.2, 1.0), 1.0 - exp(-sunNear * 0.35));
     f1 = vec4(1.0 - exp(-sunMid * 0.18), 1.0 - exp(-sunFar * 0.06), 1.0 - exp(-skyUp * 0.30), 1.0 - exp(-skySide * 0.30));

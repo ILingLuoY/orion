@@ -1,8 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// GTA VI CS_ReconstructRaymarch equivalent:
-// - Real frame dt wind-compensated reprojection matched 1:1 with cloud_gta6_core.glsl
+// Self-trained neural cloud CS_ReconstructRaymarch equivalent:
+// - Real frame dt wind-compensated reprojection matched 1:1 with cloud_neural_core.glsl
 // - YCoCg neighborhood variance clipping (eliminates sunset chroma shifts & edge halos)
 // - Depth-aware bilateral spatial fallback for untraced checkerboard / 2x2 pixels
 // - ZERO local arrays (`funcArr=0`)
@@ -22,7 +22,7 @@ layout(rgba16f, set = 0, binding = 5) uniform writeonly image2D cloudResolved;
 layout(rg32f, set = 0, binding = 6) uniform writeonly image2D cloudResolvedDepth;
 
 #include "wind_common.glsl"
-#include "cloud_gta6_core.glsl"
+#include "cloud_neural_core.glsl"
 
 const float CLOUD_DEPTH_EMPTY = 1000000.0;
 
@@ -383,11 +383,11 @@ void main()
     vec3 cameraPosition = cam.viewInverse[3].xyz;
     vec3 hitPoint = cameraPosition + worldDirectionForPixel(pixel, size) * reprojectDistance;
 
-    // Exact real-dt wind compensation matched 1:1 to cloud_gta6_core.glsl
+    // Exact real-dt wind compensation matched 1:1 to cloud_neural_core.glsl
     bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
     float rawDt = (cam.cloudTemporalParams.y > 1.0e-6) ? clamp(cam.cloudTemporalParams.y, 0.0, 0.10) : 0.0167;
     float cloudDt = overworldDimension ? rawDt : 0.0;
-    vec2 windShift2 = gta6WindOffsetXZ(cloudDt);
+    vec2 windShift2 = ncWindOffsetXZ(cloudDt);
     vec3 historyPoint = hitPoint - vec3(windShift2.x, 0.0, windShift2.y);
 
     vec2 historyUV;

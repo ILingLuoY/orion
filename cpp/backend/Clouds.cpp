@@ -5001,13 +5001,13 @@ static bool godRayHazePassEnabled()
 
 namespace
 {
-    constexpr uint32_t GTA6_CLIP_XZ = 96u;
-    constexpr uint32_t GTA6_CLIP_Y = 24u;
-    constexpr uint32_t GTA6_CLIP_Y2 = 48u;
-    constexpr uint32_t GTA6_RES_XZ = 48u;
-    constexpr uint32_t GTA6_RES_Y = 12u;
-    constexpr uint32_t GTA6_RES_Y2 = 24u;
-    constexpr uint32_t GTA6_RES_VOXELS_PER_CASCADE = GTA6_RES_XZ * GTA6_RES_Y * GTA6_RES_XZ;
+    constexpr uint32_t NC_CLIP_XZ = 96u;
+    constexpr uint32_t NC_CLIP_Y = 24u;
+    constexpr uint32_t NC_CLIP_Y2 = 48u;
+    constexpr uint32_t NC_RES_XZ = 48u;
+    constexpr uint32_t NC_RES_Y = 12u;
+    constexpr uint32_t NC_RES_Y2 = 24u;
+    constexpr uint32_t NC_RES_VOXELS_PER_CASCADE = NC_RES_XZ * NC_RES_Y * NC_RES_XZ;
 
     struct CloudClipmapPush
     {
@@ -5025,12 +5025,12 @@ namespace
         uint32_t pad0;
     };
 
-    VkDescriptorSetLayout g_cloudGta6MapSetLayout = VK_NULL_HANDLE;
-    VkDescriptorPool g_cloudGta6MapPool = VK_NULL_HANDLE;
-    VkDescriptorSet g_cloudGta6MapSet = VK_NULL_HANDLE;
-    VkPipelineLayout g_cloudGta6MapPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline g_cloudGta6MapPipeline = VK_NULL_HANDLE;
-    bool g_cloudGta6MapFailed = false;
+    VkDescriptorSetLayout g_cloudNcMapSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool g_cloudNcMapPool = VK_NULL_HANDLE;
+    VkDescriptorSet g_cloudNcMapSet = VK_NULL_HANDLE;
+    VkPipelineLayout g_cloudNcMapPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline g_cloudNcMapPipeline = VK_NULL_HANDLE;
+    bool g_cloudNcMapFailed = false;
 
     VkImage g_cloudMsCacheImage = VK_NULL_HANDLE;
     VkDeviceMemory g_cloudMsCacheMemory = VK_NULL_HANDLE;
@@ -5065,13 +5065,13 @@ namespace
     std::atomic<bool> g_cloudOnlineResidualNeedsClear{true};
     uint32_t g_cloudOnlineResidualBatchOffset = 0u;
 
-    bool createCloudGta6MapPass()
+    bool createCloudNcMapPass()
     {
-        if(g_cloudGta6MapPipeline != VK_NULL_HANDLE)
+        if(g_cloudNcMapPipeline != VK_NULL_HANDLE)
         {
             return true;
         }
-        if(g_cloudGta6MapFailed || g_device == VK_NULL_HANDLE ||
+        if(g_cloudNcMapFailed || g_device == VK_NULL_HANDLE ||
            g_cameraUboBuffer == VK_NULL_HANDLE || g_cloudV4AtlasView == VK_NULL_HANDLE)
         {
             return false;
@@ -5084,8 +5084,8 @@ namespace
             VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
             layoutInfo.bindingCount = 2u;
             layoutInfo.pBindings = bindings;
-            check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr, &g_cloudGta6MapSetLayout),
-                "gta6 cloud map set layout failed");
+            check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr, &g_cloudNcMapSetLayout),
+                "nc cloud map set layout failed");
 
             VkDescriptorPoolSize poolSizes[2] = {
                 { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u },
@@ -5095,56 +5095,56 @@ namespace
             poolInfo.maxSets = 1u;
             poolInfo.poolSizeCount = 2u;
             poolInfo.pPoolSizes = poolSizes;
-            check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &g_cloudGta6MapPool),
-                "gta6 cloud map pool failed");
+            check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr, &g_cloudNcMapPool),
+                "nc cloud map pool failed");
 
             VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-            allocInfo.descriptorPool = g_cloudGta6MapPool;
+            allocInfo.descriptorPool = g_cloudNcMapPool;
             allocInfo.descriptorSetCount = 1u;
-            allocInfo.pSetLayouts = &g_cloudGta6MapSetLayout;
-            check(vkAllocateDescriptorSets(g_device, &allocInfo, &g_cloudGta6MapSet),
-                "gta6 cloud map set allocate failed");
+            allocInfo.pSetLayouts = &g_cloudNcMapSetLayout;
+            check(vkAllocateDescriptorSets(g_device, &allocInfo, &g_cloudNcMapSet),
+                "nc cloud map set allocate failed");
 
             VkDescriptorBufferInfo camInfo{ g_cameraUboBuffer, 0u, sizeof(CameraUBO) };
             VkDescriptorImageInfo outInfo{ VK_NULL_HANDLE, g_cloudV4AtlasView, VK_IMAGE_LAYOUT_GENERAL };
             VkWriteDescriptorSet writes[2]{};
-            writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudGta6MapSet, 0u, 0u, 1u,
+            writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudNcMapSet, 0u, 0u, 1u,
                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr };
-            writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudGta6MapSet, 1u, 0u, 1u,
+            writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudNcMapSet, 1u, 0u, 1u,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr };
             vkUpdateDescriptorSets(g_device, 2u, writes, 0u, nullptr);
 
-            const std::vector<uint8_t> code = loadSpv("shaders/cloud_gta6_map.comp.spv");
+            const std::vector<uint8_t> code = loadSpv("shaders/cloud_neural_map.comp.spv");
             VkShaderModule shader = createShaderModule(g_device, code);
 
             VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             plInfo.setLayoutCount = 1u;
-            plInfo.pSetLayouts = &g_cloudGta6MapSetLayout;
-            check(vkCreatePipelineLayout(g_device, &plInfo, nullptr, &g_cloudGta6MapPipelineLayout),
-                "gta6 cloud map pipeline layout failed");
+            plInfo.pSetLayouts = &g_cloudNcMapSetLayout;
+            check(vkCreatePipelineLayout(g_device, &plInfo, nullptr, &g_cloudNcMapPipelineLayout),
+                "nc cloud map pipeline layout failed");
 
             VkComputePipelineCreateInfo cpInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
             cpInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
                 VK_SHADER_STAGE_COMPUTE_BIT, shader, "main", nullptr };
-            cpInfo.layout = g_cloudGta6MapPipelineLayout;
-            check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &cpInfo, nullptr, &g_cloudGta6MapPipeline),
-                "gta6 cloud map pipeline failed");
+            cpInfo.layout = g_cloudNcMapPipelineLayout;
+            check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &cpInfo, nullptr, &g_cloudNcMapPipeline),
+                "nc cloud map pipeline failed");
             vkDestroyShaderModule(g_device, shader, nullptr);
 
-            RTLog("[CLOUD GTA6] dynamic CloudMap pass ready (512x512)");
+            RTLog("[CLOUD NC] dynamic CloudMap pass ready (512x512)");
             return true;
         }
         catch(...)
         {
-            RTLog("[CLOUD GTA6] dynamic CloudMap pass creation failed");
-            g_cloudGta6MapFailed = true;
+            RTLog("[CLOUD NC] dynamic CloudMap pass creation failed");
+            g_cloudNcMapFailed = true;
             return false;
         }
     }
 
-    void recordCloudGta6Map(VkCommandBuffer cmd)
+    void recordCloudNcMap(VkCommandBuffer cmd)
     {
-        if(cmd == VK_NULL_HANDLE || !createCloudGta6MapPass())
+        if(cmd == VK_NULL_HANDLE || !createCloudNcMapPass())
         {
             return;
         }
@@ -5161,9 +5161,9 @@ namespace
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &preBarrier);
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_cloudGta6MapPipeline);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_cloudNcMapPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-            g_cloudGta6MapPipelineLayout, 0u, 1u, &g_cloudGta6MapSet, 0u, nullptr);
+            g_cloudNcMapPipelineLayout, 0u, 1u, &g_cloudNcMapSet, 0u, nullptr);
         vkCmdDispatch(cmd, (CLOUD_V4_ATLAS_SIZE + 7u) / 8u, (CLOUD_V4_ATLAS_SIZE + 7u) / 8u, 1u);
 
         preBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -5208,7 +5208,7 @@ namespace
             VkImageCreateInfo imgInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
             imgInfo.imageType = VK_IMAGE_TYPE_3D;
             imgInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-            imgInfo.extent = { GTA6_CLIP_XZ, GTA6_CLIP_Y2, GTA6_CLIP_XZ };
+            imgInfo.extent = { NC_CLIP_XZ, NC_CLIP_Y2, NC_CLIP_XZ };
             imgInfo.mipLevels = 1u;
             imgInfo.arrayLayers = 1u;
             imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -5224,7 +5224,7 @@ namespace
             allocBind3D(g_cloudFroxel1Image, g_cloudFroxel1Memory, g_cloudFroxel1View, "clipmap light1");
 
             VkImageCreateInfo resInfo = imgInfo;
-            resInfo.extent = { GTA6_RES_XZ, GTA6_RES_Y2, GTA6_RES_XZ };
+            resInfo.extent = { NC_RES_XZ, NC_RES_Y2, NC_RES_XZ };
             resInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             check(vkCreateImage(g_device, &resInfo, nullptr, &g_cloudOnlineResidualImage),
                 "online residual image failed");
@@ -5313,7 +5313,7 @@ namespace
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &resTexInfo, nullptr, nullptr };
             vkUpdateDescriptorSets(g_device, 8u, writes, 0u, nullptr);
 
-            const std::vector<uint8_t> code = loadSpv("shaders/cloud_gta6_ms_cache.comp.spv");
+            const std::vector<uint8_t> code = loadSpv("shaders/cloud_neural_ms_cache.comp.spv");
             VkShaderModule shader = createShaderModule(g_device, code);
 
             VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(CloudClipmapPush) };
@@ -5421,7 +5421,7 @@ namespace
         }
         catch(...)
         {
-            RTLog("[CLOUD GTA6] 3D Multi-Scattering Cache creation failed");
+            RTLog("[CLOUD NC] 3D Multi-Scattering Cache creation failed");
             g_cloudMsCacheFailed = true;
             return false;
         }
@@ -5452,7 +5452,7 @@ namespace
         }
     }
 
-    void recordCloudGta6MsCache(VkCommandBuffer cmd)
+    void recordCloudNcMsCache(VkCommandBuffer cmd)
     {
         if(cmd == VK_NULL_HANDLE || !createCloudMsCachePass())
         {
@@ -5506,10 +5506,10 @@ namespace
 
                 CloudResidualPush resPush{};
                 resPush.batchOffset = g_cloudOnlineResidualBatchOffset;
-                resPush.totalVoxels = GTA6_RES_VOXELS_PER_CASCADE;
+                resPush.totalVoxels = NC_RES_VOXELS_PER_CASCADE;
                 resPush.frameSeed = static_cast<uint32_t>(g_perfL10FrameSerial * 1664525u + 1013904223u);
                 g_cloudOnlineResidualBatchOffset =
-                    (g_cloudOnlineResidualBatchOffset + 2048u) % GTA6_RES_VOXELS_PER_CASCADE;
+                    (g_cloudOnlineResidualBatchOffset + 2048u) % NC_RES_VOXELS_PER_CASCADE;
 
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_cloudOnlineResidualPipeline);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -5544,7 +5544,7 @@ namespace
         const bool fullRebuild = !g_cloudMsCacheLayoutReady ||
             g_cloudMsCacheNeedsFullRebuild.exchange(false, std::memory_order_relaxed);
         CloudClipmapPush push{};
-        push.sliceCountZ = fullRebuild ? GTA6_CLIP_XZ : (GTA6_CLIP_XZ / 4u);
+        push.sliceCountZ = fullRebuild ? NC_CLIP_XZ : (NC_CLIP_XZ / 4u);
         push.sliceStartZ = fullRebuild ? 0u : ((static_cast<uint32_t>(g_perfL10FrameSerial) & 3u) * push.sliceCountZ);
         push.cascadeMask = 3u;
 
@@ -5554,7 +5554,7 @@ namespace
         vkCmdPushConstants(cmd, g_cloudMsCachePipelineLayout,
             VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
 
-        vkCmdDispatch(cmd, GTA6_CLIP_XZ / 4u, GTA6_CLIP_Y2 / 4u, push.sliceCountZ / 4u);
+        vkCmdDispatch(cmd, NC_CLIP_XZ / 4u, NC_CLIP_Y2 / 4u, push.sliceCountZ / 4u);
 
         for(uint32_t i = 0u; i < 2u; ++i)
         {
@@ -5569,18 +5569,18 @@ namespace
         g_cloudMsCacheReady.store(true, std::memory_order_relaxed);
     }
 
-    void destroyCloudGta6Passes()
+    void destroyCloudNcPasses()
     {
-        if(g_cloudGta6MapPipeline) vkDestroyPipeline(g_device, g_cloudGta6MapPipeline, nullptr);
-        if(g_cloudGta6MapPipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudGta6MapPipelineLayout, nullptr);
-        if(g_cloudGta6MapPool) vkDestroyDescriptorPool(g_device, g_cloudGta6MapPool, nullptr);
-        if(g_cloudGta6MapSetLayout) vkDestroyDescriptorSetLayout(g_device, g_cloudGta6MapSetLayout, nullptr);
-        g_cloudGta6MapPipeline = VK_NULL_HANDLE;
-        g_cloudGta6MapPipelineLayout = VK_NULL_HANDLE;
-        g_cloudGta6MapPool = VK_NULL_HANDLE;
-        g_cloudGta6MapSetLayout = VK_NULL_HANDLE;
-        g_cloudGta6MapSet = VK_NULL_HANDLE;
-        g_cloudGta6MapFailed = false;
+        if(g_cloudNcMapPipeline) vkDestroyPipeline(g_device, g_cloudNcMapPipeline, nullptr);
+        if(g_cloudNcMapPipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudNcMapPipelineLayout, nullptr);
+        if(g_cloudNcMapPool) vkDestroyDescriptorPool(g_device, g_cloudNcMapPool, nullptr);
+        if(g_cloudNcMapSetLayout) vkDestroyDescriptorSetLayout(g_device, g_cloudNcMapSetLayout, nullptr);
+        g_cloudNcMapPipeline = VK_NULL_HANDLE;
+        g_cloudNcMapPipelineLayout = VK_NULL_HANDLE;
+        g_cloudNcMapPool = VK_NULL_HANDLE;
+        g_cloudNcMapSetLayout = VK_NULL_HANDLE;
+        g_cloudNcMapSet = VK_NULL_HANDLE;
+        g_cloudNcMapFailed = false;
 
         if(g_cloudOnlineResidualPipeline) vkDestroyPipeline(g_device, g_cloudOnlineResidualPipeline, nullptr);
         if(g_cloudOnlineResidualPipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudOnlineResidualPipelineLayout, nullptr);
@@ -5876,11 +5876,11 @@ void recordVolumetricClouds(VkCommandBuffer cmd)
     {
         {
             ScopedVkDebugLabel cloudMapLabel(cmd, "Clouds-Map");
-            recordCloudGta6Map(cmd);
+            recordCloudNcMap(cmd);
         }
         {
             ScopedVkDebugLabel cloudMsCacheLabel(cmd, "Clouds-MsCache");
-            recordCloudGta6MsCache(cmd);
+            recordCloudNcMsCache(cmd);
         }
         // Bake cloud shadow map BEFORE fog so volumetric shafts align with real cloud gaps.
         ScopedVkDebugLabel cloudShadowLabel(cmd, "Clouds-Shadow");
@@ -7002,6 +7002,6 @@ void destroyVolumetricCloudResources()
     g_cloudSkyLutBoundGen = 0u;
     g_cloudShadowBoundSet = VK_NULL_HANDLE;
     g_cloudShadowBoundGen = 0u;
-    destroyCloudGta6Passes();
+    destroyCloudNcPasses();
     ++g_volumetricCloudSetGeneration;
 }

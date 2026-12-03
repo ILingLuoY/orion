@@ -1305,10 +1305,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         }
         this.section = PAGE_CLOUD;
 
-        this.addSectionHeader("体积云（GTA6 物理多散射）");
+        this.addSectionHeader("体积云（自训练神经多重散射）");
 
         this.addOptionRow(this.presetCycle("云风格",
-                new String[] {"GTA6 · 史诗积云", "晴朗 · 轻积云", "阴沉 · 积雨层云", "日落 · 火烧云"},
+                new String[] {"神经云 · 史诗积云", "晴朗 · 轻积云", "阴沉 · 积雨层云", "日落 · 火烧云"},
                 this::applyCloudStylePreset, this.cloudStyleIndex));
         this.addOptionRow(CycleButton.builder(
                         enabled -> Component.literal(enabled ? "开" : "关"),

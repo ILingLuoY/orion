@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 // v5 Advisor-Calibrated 3D/2D Cloud Noise Baker (Zero-Domain-Gap Parity with train_v5.cpp)
-//   - mode 0 (atlasImage, 512^2): neutral initial weather map (overwritten every frame by cloud_gta6_map.comp)
+//   - mode 0 (atlasImage, 512^2): neutral initial weather map (overwritten every frame by cloud_neural_map.comp)
 //   - mode 1 (worleyImage, 64^3): (wf3, curlX, curlY, curlZ)
 //   - mode 2 (baseVolume, 128^3): (pf4, wf3, 0.0, 1.0)
 // ZERO local arrays (`funcArr=0`).

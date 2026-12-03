@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// GTA VI + DLSS-RR Dual-Band Cloud Composite (2026-12-02)
+// Self-trained neural cloud + DLSS-RR Dual-Band Cloud Composite (2026-12-02)
 // - Removes legacy cloudShoulder() so clouds flow 1:1 into ACES2 / HDR10 PQ with Hillaire sky
 // - Fixes farBandVisibility() silhouette haloing under DLSS-RR via jitter-aligned discrete 2x2
 //   texelFetch depth conversion + bilinear visibility interpolation (never bilinearly interpolating depth!)

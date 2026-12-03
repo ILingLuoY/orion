@@ -7,7 +7,7 @@
 // References:
 //   - Sébastien Hillaire, "A Scalable and Production Ready Sky and Atmosphere
 //     Rendering Technique" (EGSR 2020)
-//   - GTA VI atmosphere architecture: runtime-parameterized UBO coefficients,
+//   - self-trained neural cloud atmosphere architecture: runtime-parameterized UBO coefficients,
 //     32-dir/64-dir LDS multi-scattering reduction, Cornette-Shanks Mie phase,
 //     3D Aerial Perspective Volume LUT.
 //
@@ -99,7 +99,7 @@ float skyHilRayleighPhase(float cosTheta)
     return (3.0 / (16.0 * SKY_HIL_PI)) * (1.0 + cosTheta * cosTheta);
 }
 
-// Cornette-Shanks Mie phase (matches GTA6 CS_SkyView 3/(8*pi) normalization)
+// Cornette-Shanks Mie phase (matches NC CS_SkyView 3/(8*pi) normalization)
 float skyHilMiePhase(float cosTheta, float g)
 {
     float g2 = g * g;

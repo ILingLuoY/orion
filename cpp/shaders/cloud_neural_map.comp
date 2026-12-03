@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) uniform CameraProperties
 layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D cloudMapOut;
 
 #include "wind_common.glsl"
-#include "cloud_gta6_core.glsl"
+#include "cloud_neural_core.glsl"
 
 float cmapHash2(ivec2 p, uint seed)
 {
@@ -27,7 +27,7 @@ float cmapHash2(ivec2 p, uint seed)
 
 int cmapWrapM(int a, int p)
 {
-    return gta6PosMod(a, p);
+    return ncPosMod(a, p);
 }
 
 float cmapVn2(vec2 x, int p, uint seed)
@@ -42,7 +42,7 @@ float cmapVn2(vec2 x, int p, uint seed)
                mix(cmapHash2(ivec2(i0.x, i1.y), seed), cmapHash2(ivec2(i1.x, i1.y), seed), u.x), u.y);
 }
 
-float evalCloudCovAt(vec2 uv, Gta6CloudParams p, out float outCell1, out float outCell2)
+float evalCloudCovAt(vec2 uv, NcCloudParams p, out float outCell1, out float outCell2)
 {
     vec2 warp = vec2(cmapVn2(uv * 3.0, 3, 19u) - 0.5, cmapVn2(uv * 3.0, 3, 47u) - 0.5) * 0.14;
     vec2 wuv = uv + warp;
@@ -73,7 +73,7 @@ void main()
         return;
     }
 
-    Gta6CloudParams p = gta6LoadCloudParams();
+    NcCloudParams p = ncLoadCloudParams();
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 
     float cell1 = 0.0;
@@ -88,7 +88,7 @@ void main()
         const float r1 = 0.011;
         for(int k = 0; k < 8; ++k)
         {
-            float ang = float(k) * (GTA6_PI * 0.25);
+            float ang = float(k) * (NC_PI * 0.25);
             float cA, cB;
             if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r1, p, cA, cB) > 0.04)
             {
@@ -102,7 +102,7 @@ void main()
             const float r2 = 0.024;
             for(int k = 0; k < 8; ++k)
             {
-                float ang = float(k) * (GTA6_PI * 0.25);
+                float ang = float(k) * (NC_PI * 0.25);
                 float cA, cB;
                 if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r2, p, cA, cB) > 0.04)
                 {
@@ -120,7 +120,7 @@ void main()
                 const float r3 = 0.048;
                 for(int k = 0; k < 8; ++k)
                 {
-                    float ang = float(k) * (GTA6_PI * 0.25);
+                    float ang = float(k) * (NC_PI * 0.25);
                     float cA, cB;
                     if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r3, p, cA, cB) > 0.04)
                     {

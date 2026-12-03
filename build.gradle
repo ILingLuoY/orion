@@ -333,8 +333,8 @@ def rtxRuntimeShaderFiles = [
 		"volumetric_clouds.comp.spv",
 		"volumetric_cloud_resolve.comp.spv",
 		"volumetric_cloud_composite.comp.spv",
-		"cloud_gta6_map.comp.spv",
-		"cloud_gta6_ms_cache.comp.spv",
+		"cloud_neural_map.comp.spv",
+		"cloud_neural_ms_cache.comp.spv",
 		"cloud_online_residual.comp.spv",
 	// 2026-10-04：体积光合成 pass（1/2 分辨率 {散射,透射率} → 全分辨率深度感知
 	// 上采样并 scene*a+rgb）。漏打包 ⇒ createVolumetricCloudPipeline 里 loadSpv

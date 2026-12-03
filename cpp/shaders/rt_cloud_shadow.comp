@@ -1,8 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// GTA VI CS_DensityShadowMap equivalent: soft cloud shadow map (256x256, +-512 blocks)
-// using the exact same gta6SampleDensity() & gta6WindOffsetXZ() as volumetric_clouds_v5.comp.
+// Self-trained neural cloud CS_DensityShadowMap equivalent: soft cloud shadow map (256x256, +-512 blocks)
+// using the exact same ncSampleDensity() & ncWindOffsetXZ() as volumetric_clouds_v5.comp.
 // ZERO local arrays (`funcArr=0`).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -20,7 +20,7 @@ layout(rgba8, set = 0, binding = 4) uniform writeonly image2D cloudShadowOut;
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
-#include "cloud_gta6_core.glsl"
+#include "cloud_neural_core.glsl"
 
 const float CLOUD_SHADOW_EXTENT = 512.0;
 const int CLOUD_SHADOW_STEPS = 6;
@@ -42,15 +42,15 @@ void main()
 
     if(validPixel && cam.cloudParams1.w >= 0.5)
     {
-        Gta6CloudParams p = gta6LoadCloudParams();
+        NcCloudParams p = ncLoadCloudParams();
         const vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
         const vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
         const vec2 ndc = uv * 2.0 - 1.0;
 
         // Overhead cloud coverage & storm weight directly above ground/zenith projection
         const vec2 windDir = windDirXZ();
-        const vec2 windUV = gta6WindOffsetXZ(p.timeSec);
-        const float wTile = GTA6_WEATHER_TILE * p.weatherScale;
+        const vec2 windUV = ncWindOffsetXZ(p.timeSec);
+        const float wTile = NC_WEATHER_TILE * p.weatherScale;
         const vec2 zenithWorldXZ = (cameraPos.xz - p.anchorXZ) + ndc * CLOUD_SHADOW_EXTENT - windUV - windDir * 130.0;
         const vec4 zenithCmap = textureLod(cloudWeather, zenithWorldXZ / wTile + 0.5, 0.0);
         overheadCov = clamp(zenithCmap.r, 0.0, 1.0);
@@ -79,7 +79,7 @@ void main()
                     relZ + sunDir.z * stepDist);
 
                 float dummyH = 0.0;
-                float density = gta6SampleDensity(samplePos, camAlt, 1.0, true, p,
+                float density = ncSampleDensity(samplePos, camAlt, 1.0, true, p,
                     cloudWeather, cloudBase, cloudErosion, dummyH);
                 opticalDepth += density * pathStep;
             }
@@ -96,7 +96,7 @@ void main()
         return;
     }
 
-    // 3x3 weighted in-tile blur (matches GTA6 DensityShadowBlur) for smooth god-ray shafts
+    // 3x3 weighted in-tile blur (matches NC DensityShadowBlur) for smooth god-ray shafts
     vec2 accum = vec2(0.0);
     float wSum = 0.0;
     for(int dy = -1; dy <= 1; ++dy)

@@ -3,7 +3,7 @@
 
 // =============================================================================
 // sky_hil_multiscatter.comp — Hillaire 2020 Multi-Scattering LUT (32 x 32)
-// GTA6-style 64-thread workgroup (1x1x64) with LDS tree reduction.
+// Self-trained neural cloud 64-thread workgroup (1x1x64) with LDS tree reduction.
 // Computes unit-irradiance Psi(r, muSun) = L_2 / (1 - f_ms) with true
 // RGB scattering transfer factor f_ms = 1/(4pi) int int T * sigma_s dt dw.
 // =============================================================================
