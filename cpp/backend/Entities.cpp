@@ -142,15 +142,20 @@ void destroyEntityPbrFallbackResources()
 }
 
 static bool g_thirdPersonPlayerSeenThisFrame = false;
+static std::array<float, 3> g_entityCaptureOrigin{};
 
 extern "C"
-JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginEntityFrame(
+JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginEntityFrameAt(
     JNIEnv*,
-    jclass
+    jclass,
+    jfloat captureX,
+    jfloat captureY,
+    jfloat captureZ
 )
 {
     std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
     g_thirdPersonPlayerSeenThisFrame = false;
+    g_entityCaptureOrigin = {captureX, captureY, captureZ};
     if(g_cameraUboMapped)
     {
         const CameraUBO* camera =
@@ -237,12 +242,17 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
         0.0f
     );
 
+    // Hand vertices are relative to the RT camera. World entities are relative to
+    // Minecraft's capture origin and must stay anchored when the RT camera bobs.
+    const float originX = handBatch ? g_dynamicCaptureCameraX : g_entityCaptureOrigin[0];
+    const float originY = handBatch ? g_dynamicCaptureCameraY : g_entityCaptureOrigin[1];
+    const float originZ = handBatch ? g_dynamicCaptureCameraZ : g_entityCaptureOrigin[2];
     for(int index = 0; index < vertexCount; ++index)
     {
         Vertex vertex = source[index];
-        vertex.x += g_dynamicCaptureCameraX;
-        vertex.y += g_dynamicCaptureCameraY;
-        vertex.z += g_dynamicCaptureCameraZ;
+        vertex.x += originX;
+        vertex.y += originY;
+        vertex.z += originZ;
         vertex.materialId = 0.0f;
         if(handBatch)
         {

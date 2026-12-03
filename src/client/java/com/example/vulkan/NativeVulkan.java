@@ -92,7 +92,7 @@ public final class NativeVulkan {
             int spriteRectCount
     );
 
-    public static native void beginEntityFrame();
+    public static native void beginEntityFrameAt(float captureX, float captureY, float captureZ);
 
     /**
      * 2026-10-09 运动矢量（DLSS-RR）：{@code motionPointer} 是**可选**的位移通道，

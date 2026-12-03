@@ -651,6 +651,7 @@ public class VulkanCameraMixin {
         EntityRtCapture.setHandCameraState(
                 viewRotArray,
                 viewInvArray,
+                cameraState.pos,
                 effectiveFovDegrees,
                 cameraState.hudFov
         );

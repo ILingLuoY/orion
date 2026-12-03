@@ -327,7 +327,7 @@ public final class EntityRtCapture {
     }
 
     /**
-     * 打开实体帧窗口，**幂等**（每帧恰恰一次原生 {@code beginEntityFrame()}）。
+     * 打开实体帧窗口，**幂等**（每帧恰恰一次原生 {@link NativeVulkan#beginEntityFrameAt}）。
      *
      * <p>⚠ 2026-10-25 修正（旧注释与 26.3 源码不符）：26.3 的实际顺序是
      * {@code GameRenderer.renderLevel()} → {@code levelRenderer.render(...)}（世界）
@@ -355,7 +355,7 @@ public final class EntityRtCapture {
             pruneEntityMotionTrackers();
         }
         beginFrame();
-        NativeVulkan.beginEntityFrame();
+        NativeVulkan.beginEntityFrameAt(cameraWorldX, cameraWorldY, cameraWorldZ);
     }
 
     private static boolean handPhase;
@@ -1577,6 +1577,7 @@ public final class EntityRtCapture {
     public static void setHandCameraState(
             float[] curViewRotColMajor,
             float[] curViewInvColMajor,
+            net.minecraft.world.phys.Vec3 captureOrigin,
             float worldFovDeg,
             float hudFovDeg) {
         if (curViewRotColMajor == null || curViewRotColMajor.length < 16
@@ -1587,12 +1588,9 @@ public final class EntityRtCapture {
         System.arraycopy(curViewRotColMajor, 0, handCurViewRot, 0, 16);
         System.arraycopy(curViewInvColMajor, 0, handCurViewInv, 0, 16);
 
-        prevCameraWorldX = cameraWorldX;
-        prevCameraWorldY = cameraWorldY;
-        prevCameraWorldZ = cameraWorldZ;
-        cameraWorldX = curViewInvColMajor[12];
-        cameraWorldY = curViewInvColMajor[13];
-        cameraWorldZ = curViewInvColMajor[14];
+        // Vanilla subtracts CameraRenderState.pos when it submits world entities.
+        // The RT inverse view also includes the translation from view/hurt bob.
+        setCameraOrigin((float) captureOrigin.x, (float) captureOrigin.y, (float) captureOrigin.z);
 
         float clampedWorldFov = (Float.isFinite(worldFovDeg) && worldFovDeg >= 10.0f && worldFovDeg <= 150.0f)
                 ? worldFovDeg : 70.0f;
@@ -1784,9 +1782,9 @@ public final class EntityRtCapture {
         final boolean handCameraMoved = HAND_CAMERA_MV && batch.diagHand
                 && handCameraStateValid
                 && prevCameraRotationValid
-                && (Math.abs(prevCameraWorldX - cameraWorldX) > 1.0e-6f
-                        || Math.abs(prevCameraWorldY - cameraWorldY) > 1.0e-6f
-                        || Math.abs(prevCameraWorldZ - cameraWorldZ) > 1.0e-6f);
+                && (Math.abs(handPrevViewInv[12] - handCurViewInv[12]) > 1.0e-6f
+                        || Math.abs(handPrevViewInv[13] - handCurViewInv[13]) > 1.0e-6f
+                        || Math.abs(handPrevViewInv[14] - handCurViewInv[14]) > 1.0e-6f);
 
         long motionPointer = 0L;
         final long motionStartNanos =
@@ -1877,6 +1875,18 @@ public final class EntityRtCapture {
             final float[] positionStore = batch.vertexHistoryPositions(motionFloats);
             final boolean needMotion = useVertexHistory || batch.hasPoseDelta;
             if (needMotion || positionStore != null) {
+                // Convert capture-relative motion to RT view-relative motion. The hit shaders
+                // add the previous-minus-current RT view origin to recover world motion.
+                final float rebaseX = (prevCameraWorldX - handPrevViewInv[12])
+                        - (cameraWorldX - handCurViewInv[12]);
+                final float rebaseY = (prevCameraWorldY - handPrevViewInv[13])
+                        - (cameraWorldY - handCurViewInv[13]);
+                final float rebaseZ = (prevCameraWorldZ - handPrevViewInv[14])
+                        - (cameraWorldZ - handCurViewInv[14]);
+                final boolean rebaseMotion = rebaseX != 0.0f || rebaseY != 0.0f || rebaseZ != 0.0f;
+                final boolean viewOriginMoved = handPrevViewInv[12] != handCurViewInv[12]
+                        || handPrevViewInv[13] != handCurViewInv[13]
+                        || handPrevViewInv[14] != handCurViewInv[14];
                 final ByteBuffer motion = needMotion ? batch.motionScratchFor(motionFloats) : null;
                 final ByteBuffer positions = batch.buffer;
                 final float[] delta = batch.poseDelta;
@@ -1888,8 +1898,8 @@ public final class EntityRtCapture {
                     final float pz = positions.getFloat(offset + 8);
                     if (needMotion) {
                         float mx;
-                        final float my;
-                        final float mz;
+                        float my;
+                        float mz;
                         if (useVertexHistory) {
                             final int motionIndex = vertex * 3;
                             mx = positionStore[motionIndex] - px;
@@ -1900,7 +1910,16 @@ public final class EntityRtCapture {
                             my = delta[4] * px + delta[5] * py + delta[6] * pz + delta[7] - py;
                             mz = delta[8] * px + delta[9] * py + delta[10] * pz + delta[11] - pz;
                         }
-                        anyMotion |= mx != 0.0F || my != 0.0F || mz != 0.0F;
+                        if (rebaseMotion) {
+                            mx += rebaseX;
+                            my += rebaseY;
+                            mz += rebaseZ;
+                            if (viewOriginMoved && mx == 0.0f && my == 0.0f && mz == 0.0f) {
+                                // The hit shaders reserve zero for missing motion.
+                                mx = 1.0e-6f;
+                            }
+                        }
+                        anyMotion |= mx != 0.0f || my != 0.0f || mz != 0.0f;
                         motion.putFloat(mx).putFloat(my).putFloat(mz);
                     }
                     if (positionStore != null) {
